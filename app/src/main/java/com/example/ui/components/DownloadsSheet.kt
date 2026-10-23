@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -26,10 +27,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
@@ -40,7 +43,6 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sort
-import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -48,6 +50,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -90,10 +95,10 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 enum class DownloadSortOption(val label: String) {
-    NEWEST("ล่าสุดก่อน"),
-    OLDEST("เก่าสุดก่อน"),
-    SIZE_DESC("ใหญ่ไปเล็ก"),
-    SIZE_ASC("เล็กไปใหญ่"),
+    NEWEST("ล่าสุด"),
+    OLDEST("เก่าสุด"),
+    SIZE_DESC("ใหญ่สุด"),
+    SIZE_ASC("เล็กสุด"),
     NAME_ASC("ชื่อ A-Z")
 }
 
@@ -113,7 +118,16 @@ fun DownloadsSheet(
     var selectedCategory by remember { mutableStateOf(FileCategory.ALL) }
     var currentSort by remember { mutableStateOf(DownloadSortOption.NEWEST) }
     var showSortMenu by remember { mutableStateOf(false) }
+
+    // Multi-selection states
+    var isSelectionMode by remember { mutableStateOf(false) }
+    val selectedItemPaths = remember { mutableStateListOf<String>() }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+
+    // Dialog states
     var fileToDelete by remember { mutableStateOf<DownloadItem?>(null) }
+    var fileToRename by remember { mutableStateOf<DownloadItem?>(null) }
+    var renameInputText by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         DownloadHelper.refreshDownloads(context)
@@ -150,213 +164,280 @@ fun DownloadsSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         dragHandle = null,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         containerColor = MaterialTheme.colorScheme.surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.88f)
-                .padding(bottom = 12.dp)
+                .fillMaxHeight(0.85f)
+                .padding(bottom = 8.dp)
         ) {
-            // Drag Handle Bar Visual
+            // Drag handle pill
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 4.dp),
+                    .padding(top = 8.dp, bottom = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Surface(
                     modifier = Modifier
-                        .width(36.dp)
-                        .height(4.dp),
+                        .width(32.dp)
+                        .height(3.5.dp),
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
                 ) {}
             }
 
-            // Header Title Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DownloadDone,
-                            contentDescription = "ดาวน์โหลด",
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(14.dp))
-                    Column {
-                        Text(
-                            text = "คลังดาวน์โหลด",
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "${downloads.size} รายการ • ใช้พื้นที่ $totalSizeFormatted",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                IconButton(
-                    onClick = {
-                        coroutineScope.launch {
-                            sheetState.hide()
-                            onDismiss()
-                        }
-                    }
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "ปิด",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            // Quick Storage & Summary Banner Card
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-            ) {
+            // Minimalist Header Bar
+            if (isSelectionMode) {
+                // Selection Mode Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Storage,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        IconButton(
+                            onClick = {
+                                isSelectionMode = false
+                                selectedItemPaths.clear()
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "ยกเลิกการเลือก",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "จัดเก็บในโฟลเดอร์แอปหลัก",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                            text = "เลือกแล้ว ${selectedItemPaths.size} รายการ",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
 
-                    // Sort Button Dropdown
-                    Box {
-                        AssistChip(
-                            onClick = { showSortMenu = true },
-                            label = {
-                                Text(
-                                    text = currentSort.label,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // Select All / Deselect All
+                        val allSelected = filteredList.isNotEmpty() && filteredList.all { selectedItemPaths.contains(it.file.absolutePath) }
+                        TextButton(
+                            onClick = {
+                                if (allSelected) {
+                                    selectedItemPaths.clear()
+                                } else {
+                                    selectedItemPaths.clear()
+                                    selectedItemPaths.addAll(filteredList.map { it.file.absolutePath })
+                                }
                             },
-                            leadingIcon = {
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (allSelected) "ยกเลิกเลือก" else "เลือกทั้งหมด",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        // Batch Delete Button
+                        IconButton(
+                            onClick = {
+                                if (selectedItemPaths.isNotEmpty()) {
+                                    showBatchDeleteConfirm = true
+                                }
+                            },
+                            enabled = selectedItemPaths.isNotEmpty(),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "ลบที่เลือก",
+                                tint = if (selectedItemPaths.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Normal Minimalist Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DownloadDone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "ดาวน์โหลด",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 16.sp),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${downloads.size} ไฟล์ • $totalSizeFormatted",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (downloads.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    isSelectionMode = true
+                                    selectedItemPaths.clear()
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Default.Sort,
-                                    contentDescription = "เรียงตาม",
+                                    imageVector = Icons.Default.Checklist,
+                                    contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                labelColor = MaterialTheme.colorScheme.primary
-                            ),
-                            border = AssistChipDefaults.assistChipBorder(
-                                enabled = true,
-                                borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                            )
-                        )
-
-                        DropdownMenu(
-                            expanded = showSortMenu,
-                            onDismissRequest = { showSortMenu = false },
-                            shape = RoundedCornerShape(16.dp)
-                        ) {
-                            DownloadSortOption.entries.forEach { option ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = option.label,
-                                            fontWeight = if (option == currentSort) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (option == currentSort) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                        )
-                                    },
-                                    onClick = {
-                                        currentSort = option
-                                        showSortMenu = false
-                                    }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "เลือกลบ",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                coroutineScope.launch {
+                                    sheetState.hide()
+                                    onDismiss()
+                                }
+                            },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "ปิด",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
 
-            // Search Bar Input
+            // Minimal Search Bar
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                placeholder = { Text("ค้นหาชื่อไฟล์...", fontSize = 14.sp) },
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                placeholder = { Text("ค้นหาไฟล์...", fontSize = 13.sp) },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Default.Search,
                         contentDescription = "ค้นหา",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
                     )
                 },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "ล้าง", modifier = Modifier.size(18.dp))
+                        IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(24.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "ล้าง", modifier = Modifier.size(16.dp))
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(14.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.18f),
+                    focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
                     unfocusedBorderColor = Color.Transparent
                 )
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Category Filter Chips with Dynamic Badges
+            // Category Filter Chips & Sort Button Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                // Compact Sort Chip
+                Box {
+                    AssistChip(
+                        onClick = { showSortMenu = true },
+                        label = {
+                            Text(
+                                text = currentSort.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Sort,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+                            labelColor = MaterialTheme.colorScheme.onSurface
+                        ),
+                        border = null
+                    )
+
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false },
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        DownloadSortOption.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = option.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (option == currentSort) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (option == currentSort) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                onClick = {
+                                    currentSort = option
+                                    showSortMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+
                 FileCategory.entries.forEach { category ->
                     val count = remember(downloads, category) {
                         if (category == FileCategory.ALL) downloads.size
@@ -368,30 +449,31 @@ fun DownloadsSheet(
                         onClick = { selectedCategory = category },
                         label = {
                             Text(
-                                text = "${category.label} ($count)",
-                                fontSize = 12.sp,
-                                fontWeight = if (selectedCategory == category) FontWeight.Bold else FontWeight.Medium
+                                text = if (category == FileCategory.ALL) "ทั้งหมด ($count)" else "${category.label} ($count)",
+                                fontSize = 11.sp,
+                                fontWeight = if (selectedCategory == category) FontWeight.Bold else FontWeight.Normal
                             )
                         },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(10.dp),
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.primary,
                             selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
                             labelColor = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        ),
+                        border = null
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            // Downloaded Files List or Modern Empty State
+            // File List or Empty State
             if (filteredList.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(32.dp),
+                        .padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -400,37 +482,32 @@ fun DownloadsSheet(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(80.dp)
+                                .size(56.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)),
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = if (searchQuery.isNotEmpty()) Icons.Default.Search else Icons.Default.DownloadDone,
                                 contentDescription = null,
-                                modifier = Modifier.size(40.dp),
-                                tint = MaterialTheme.colorScheme.primary
+                                modifier = Modifier.size(28.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                             )
                         }
-                        Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = if (searchQuery.isNotEmpty()) "ไม่พบไฟล์ที่ตรงกับ \"$searchQuery\"" else "ไม่มีไฟล์ในหมวดหมู่นี้",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            text = if (searchQuery.isNotEmpty()) "ไม่พบไฟล์ที่ตรงกับคำค้นหา" else "ยังไม่มีไฟล์ดาวน์โหลด",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium, fontSize = 14.sp),
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = if (searchQuery.isNotEmpty()) "ลองเปลี่ยนคำค้นหา หรือล้างช่องค้นหา" else "เมื่อคุณดาวน์โหลดไฟล์จากเว็บ จะแสดงผลที่นี่ทันที",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                         if (searchQuery.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(16.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
                             OutlinedButton(
                                 onClick = { searchQuery = "" },
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                             ) {
-                                Text("ล้างการค้นหา")
+                                Text("ล้างคำค้นหา", fontSize = 12.sp)
                             }
                         }
                     }
@@ -438,14 +515,36 @@ fun DownloadsSheet(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(filteredList, key = { it.file.absolutePath }) { item ->
-                        DownloadItemCard(
+                        val isSelected = selectedItemPaths.contains(item.file.absolutePath)
+                        MinimalDownloadItemCard(
                             item = item,
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
+                            onToggleSelection = {
+                                if (isSelected) {
+                                    selectedItemPaths.remove(item.file.absolutePath)
+                                } else {
+                                    selectedItemPaths.add(item.file.absolutePath)
+                                }
+                            },
                             onClick = {
-                                DownloadHelper.openFile(context, item)
+                                if (isSelectionMode) {
+                                    if (isSelected) {
+                                        selectedItemPaths.remove(item.file.absolutePath)
+                                    } else {
+                                        selectedItemPaths.add(item.file.absolutePath)
+                                    }
+                                } else {
+                                    DownloadHelper.openFile(context, item)
+                                }
+                            },
+                            onRename = {
+                                fileToRename = item
+                                renameInputText = item.fileName.substringBeforeLast(".")
                             },
                             onOpenInTts = if (item.isNovelOrText && onOpenInNovelReader != null) {
                                 {
@@ -468,7 +567,87 @@ fun DownloadsSheet(
         }
     }
 
-    // Delete Confirmation Dialog
+    // Rename File Dialog
+    if (fileToRename != null) {
+        val target = fileToRename!!
+        val originalExt = remember(target) { target.file.extension }
+        AlertDialog(
+            onDismissRequest = { fileToRename = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "เปลี่ยนชื่อไฟล์",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        text = "ใส่นามสกุลเดิมให้อัตโนมัติ: .$originalExt",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = renameInputText,
+                        onValueChange = { renameInputText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        trailingIcon = {
+                            if (originalExt.isNotBlank()) {
+                                Text(
+                                    text = ".$originalExt",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(end = 12.dp)
+                                )
+                            }
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = renameInputText.trim()
+                        if (trimmed.isBlank()) {
+                            Toast.makeText(context, "ชื่อไฟล์ต้องไม่ว่างเปล่า", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        val finalName = if (originalExt.isNotBlank()) "$trimmed.$originalExt" else trimmed
+                        coroutineScope.launch {
+                            val success = DownloadHelper.renameFile(context, target, finalName)
+                            if (success) {
+                                Toast.makeText(context, "เปลี่ยนชื่อเรียบร้อย", Toast.LENGTH_SHORT).show()
+                                fileToRename = null
+                            } else {
+                                Toast.makeText(context, "ไม่สามารถเปลี่ยนชื่อได้ (อาจมีชื่อนี้อยู่แล้ว)", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("บันทึก", fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { fileToRename = null }) {
+                    Text("ยกเลิก", fontSize = 13.sp)
+                }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
+
+    // Single Delete Confirmation Dialog
     if (fileToDelete != null) {
         val target = fileToDelete!!
         AlertDialog(
@@ -478,18 +657,19 @@ fun DownloadsSheet(
                     imageVector = Icons.Default.Delete,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(24.dp)
                 )
             },
             title = {
                 Text(
                     text = "ลบไฟล์ดาวน์โหลด?",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 )
             },
             text = {
                 Text(
-                    text = "คุณต้องการลบไฟล์ \"${target.fileName}\" ใช่หรือไม่?\n\nไฟล์นี้จะถูกลบออกจากที่จัดเก็บอย่างถาวร"
+                    text = "คุณต้องการลบไฟล์ \"${target.fileName}\" ใช่หรือไม่? (ไฟล์จะถูกลบออกจากเครื่องอย่างถาวร)",
+                    fontSize = 13.sp
                 )
             },
             confirmButton = {
@@ -497,17 +677,72 @@ fun DownloadsSheet(
                     onClick = {
                         coroutineScope.launch {
                             DownloadHelper.deleteFile(context, target)
+                            selectedItemPaths.remove(target.file.absolutePath)
                             fileToDelete = null
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Text("ลบถาวร", color = MaterialTheme.colorScheme.onError)
+                    Text("ลบถาวร", color = MaterialTheme.colorScheme.onError, fontSize = 13.sp)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { fileToDelete = null }) {
-                    Text("ยกเลิก")
+                    Text("ยกเลิก", fontSize = 13.sp)
+                }
+            },
+            shape = RoundedCornerShape(20.dp)
+        )
+    }
+
+    // Batch Delete Confirmation Dialog
+    if (showBatchDeleteConfirm) {
+        val itemsToDelete = remember(selectedItemPaths, downloads) {
+            downloads.filter { selectedItemPaths.contains(it.file.absolutePath) }
+        }
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(26.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = "ลบ ${itemsToDelete.size} ไฟล์ที่เลือก?",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                )
+            },
+            text = {
+                Text(
+                    text = "ไฟล์ทั้งหมดที่เลือกจะถูกลบออกจากเครื่องอย่างถาวร ไม่สามารถกู้คืนได้",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        coroutineScope.launch {
+                            val deletedCount = DownloadHelper.deleteMultipleFiles(context, itemsToDelete)
+                            Toast.makeText(context, "ลบแล้ว $deletedCount ไฟล์", Toast.LENGTH_SHORT).show()
+                            selectedItemPaths.clear()
+                            isSelectionMode = false
+                            showBatchDeleteConfirm = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("ลบ (${itemsToDelete.size})", color = MaterialTheme.colorScheme.onError, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text("ยกเลิก", fontSize = 13.sp)
                 }
             },
             shape = RoundedCornerShape(20.dp)
@@ -516,9 +751,13 @@ fun DownloadsSheet(
 }
 
 @Composable
-fun DownloadItemCard(
+fun MinimalDownloadItemCard(
     item: DownloadItem,
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    onToggleSelection: () -> Unit,
     onClick: () -> Unit,
+    onRename: () -> Unit,
     onOpenInTts: (() -> Unit)? = null,
     onShare: () -> Unit,
     onDelete: () -> Unit
@@ -535,124 +774,162 @@ fun DownloadItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onClick() },
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
         ),
+        border = if (isSelected) androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp)
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+            // Checkbox in selection mode
+            if (isSelectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onToggleSelection() },
+                    modifier = Modifier.size(36.dp),
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = MaterialTheme.colorScheme.primary
+                    )
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            }
+
+            // File Icon
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(bgTint),
+                contentAlignment = Alignment.Center
             ) {
-                // File Type Visual Badge Icon
-                Box(
-                    modifier = Modifier
-                        .size(50.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(bgTint),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
 
-                Spacer(modifier = Modifier.width(14.dp))
+            Spacer(modifier = Modifier.width(10.dp))
 
-                // File Details Name & Meta
-                Column(
-                    modifier = Modifier.weight(1f)
+            // File Information
+            Column(
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = item.fileName,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium, fontSize = 13.5.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Text(
-                        text = item.fileName,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = bgTint.copy(alpha = 0.85f)
                     ) {
-                        // File Extension Badge Pill
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = bgTint.copy(alpha = 0.9f)
-                        ) {
-                            Text(
-                                text = extensionLabel,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = iconTint,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-
                         Text(
-                            text = item.formattedSize,
-                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "•",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = item.formattedDate,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = extensionLabel,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = iconTint,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
                     }
-                }
 
-                // More Options Menu
+                    Text(
+                        text = item.formattedSize,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Normal),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "•",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = item.formattedDate,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Quick Read TTS button if available and not in selection mode
+            if (!isSelectionMode && onOpenInTts != null) {
+                IconButton(
+                    onClick = onOpenInTts,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RecordVoiceOver,
+                        contentDescription = "อ่านด้วยเสียง TTS",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // 3-dots Menu if not in selection mode
+            if (!isSelectionMode) {
                 Box {
                     IconButton(
                         onClick = { showMenu = true },
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.MoreVert,
                             contentDescription = "เมนูเพิ่มเติม",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
                     DropdownMenu(
                         expanded = showMenu,
                         onDismissRequest = { showMenu = false },
-                        shape = RoundedCornerShape(16.dp)
+                        shape = RoundedCornerShape(14.dp)
                     ) {
                         DropdownMenuItem(
-                            text = { Text("เปิดไฟล์ด้วยแอปอื่น") },
-                            leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null) },
+                            text = { Text("เปิดไฟล์", fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp)) },
                             onClick = {
                                 showMenu = false
                                 onClick()
                             }
                         )
 
+                        DropdownMenuItem(
+                            text = { Text("เปลี่ยนชื่อไฟล์", fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                showMenu = false
+                                onRename()
+                            }
+                        )
+
                         if (onOpenInTts != null) {
                             DropdownMenuItem(
-                                text = { Text("อ่านด้วยเสียง (TTS)") },
+                                text = { Text("อ่านด้วยเสียง (TTS)", fontSize = 13.sp) },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Default.RecordVoiceOver,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 },
                                 onClick = {
@@ -663,8 +940,8 @@ fun DownloadItemCard(
                         }
 
                         DropdownMenuItem(
-                            text = { Text("แชร์ไฟล์") },
-                            leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                            text = { Text("แชร์ไฟล์", fontSize = 13.sp) },
+                            leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp)) },
                             onClick = {
                                 showMenu = false
                                 onShare()
@@ -674,53 +951,19 @@ fun DownloadItemCard(
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
                         DropdownMenuItem(
-                            text = { Text("ลบไฟล์", color = MaterialTheme.colorScheme.error) },
+                            text = { Text("ลบไฟล์", color = MaterialTheme.colorScheme.error, fontSize = 13.sp) },
                             leadingIcon = {
                                 Icon(
                                     Icons.Default.Delete,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             },
                             onClick = {
                                 showMenu = false
                                 onDelete()
                             }
-                        )
-                    }
-                }
-            }
-
-            // Quick Direct Action Button (e.g. Read TTS direct shortcut button for novel files)
-            if (onOpenInTts != null) {
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = onOpenInTts,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.RecordVoiceOver,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "อ่านด้วยเสียง TTS",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
@@ -735,32 +978,32 @@ private fun getFileVisuals(category: FileCategory): Triple<ImageVector, Color, C
         FileCategory.NOVEL -> Triple(
             Icons.Default.Description,
             Color(0xFF0288D1),
-            Color(0xFFE1F5FE)
+            Color(0xFF0288D1).copy(alpha = 0.15f)
         )
         FileCategory.DOCUMENT -> Triple(
             Icons.Default.PictureAsPdf,
-            Color(0xFFD32F2F),
-            Color(0xFFFFEBEE)
+            Color(0xFFE53935),
+            Color(0xFFE53935).copy(alpha = 0.15f)
         )
         FileCategory.AUDIO -> Triple(
             Icons.Default.Audiotrack,
-            Color(0xFF7B1FA2),
-            Color(0xFFF3E5F5)
+            Color(0xFF8E24AA),
+            Color(0xFF8E24AA).copy(alpha = 0.15f)
         )
         FileCategory.IMAGE -> Triple(
             Icons.Default.Image,
-            Color(0xFFE65100),
-            Color(0xFFFFF3E0)
+            Color(0xFFFB8C00),
+            Color(0xFFFB8C00).copy(alpha = 0.15f)
         )
         FileCategory.ARCHIVE -> Triple(
             Icons.Default.FolderZip,
-            Color(0xFF388E3C),
-            Color(0xFFE8F5E9)
+            Color(0xFF43A047),
+            Color(0xFF43A047).copy(alpha = 0.15f)
         )
         else -> Triple(
             Icons.Default.InsertDriveFile,
-            Color(0xFF546E7A),
-            Color(0xFFECEFF1)
+            Color(0xFF78909C),
+            Color(0xFF78909C).copy(alpha = 0.15f)
         )
     }
 }

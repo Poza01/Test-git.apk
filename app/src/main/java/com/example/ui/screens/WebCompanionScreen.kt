@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -74,6 +75,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import java.util.Locale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -138,6 +145,7 @@ fun WebCompanionScreen(
 
     var showChromeMenu by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
+    var pendingDownload by remember { mutableStateOf<ChromePendingDownload?>(null) }
 
     LaunchedEffect(Unit) {
         DownloadHelper.init(context)
@@ -209,6 +217,22 @@ fun WebCompanionScreen(
                 }
             })();
         """.trimIndent(), null)
+
+        bridge.onDownloadConfirmationRequested = { cleanFileName, cleanMime, base64Data ->
+            val approxSize = (base64Data.length * 3L / 4L)
+            val isDuplicate = DownloadHelper.doesFileExist(context, cleanFileName)
+            pendingDownload = ChromePendingDownload(
+                url = "",
+                userAgent = null,
+                contentDisposition = null,
+                mimetype = cleanMime,
+                fileName = cleanFileName,
+                contentLength = approxSize,
+                isDuplicate = isDuplicate,
+                isBlob = false,
+                base64Payload = base64Data
+            )
+        }
 
         bridge.onTranslationStatusChange = { status, _ ->
             when (status) {
@@ -892,8 +916,8 @@ fun WebCompanionScreen(
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
 
-                        // Hardware Acceleration & Smooth Scroll Physics
-                        setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                        // Direct Chromium Hardware Acceleration without double-buffering overhead
+                        setLayerType(android.view.View.LAYER_TYPE_NONE, null)
                         isVerticalScrollBarEnabled = false
                         isHorizontalScrollBarEnabled = false
                         isScrollbarFadingEnabled = true
@@ -935,54 +959,52 @@ fun WebCompanionScreen(
                         addJavascriptInterface(bridge, NovelTtsBridge.JS_INTERFACE_NAME)
 
                         // Native File Download Listener (.txt, .epub, .pdf, attachments, blob/data)
-                        // Directly opens the ROM / Android system browser chooser (Chrome, etc.)
-                        setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                        // Shows Google Chrome-style confirmation dialog (asking before download and handling duplicate files)
+                        setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
                             try {
                                 if (url.startsWith("blob:") || url.startsWith("data:")) {
-                                    evaluateJavascript("""
-                                        (function() {
-                                            fetch('$url')
-                                                .then(function(r) { return r.blob(); })
-                                                .then(function(blob) {
-                                                    var reader = new FileReader();
-                                                    reader.onloadend = function() {
-                                                        if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.saveBase64File === 'function') {
-                                                            var inferredExt = '.txt';
-                                                            var mime = (blob.type || '${mimetype ?: ""}').toLowerCase();
-                                                            if (mime.includes('json')) inferredExt = '.json';
-                                                            else if (mime.includes('epub')) inferredExt = '.epub';
-                                                            else if (mime.includes('pdf')) inferredExt = '.pdf';
-                                                            var suggestedName = '${URLUtil.guessFileName(url, contentDisposition, mimetype)}';
-                                                            if (!suggestedName || suggestedName.endsWith('.bin')) {
-                                                                suggestedName = 'novel_' + Date.now() + inferredExt;
-                                                            }
-                                                            window.AndroidTtsBridge.saveBase64File(
-                                                                reader.result,
-                                                                blob.type || '${mimetype ?: "text/plain"}',
-                                                                suggestedName
-                                                            );
-                                                        }
-                                                    };
-                                                    reader.readAsDataURL(blob);
-                                                })
-                                                .catch(function(err) {
-                                                    console.error(err);
-                                                });
-                                        })();
-                                    """.trimIndent(), null)
+                                    var suggestedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                                    try {
+                                        suggestedName = java.net.URLDecoder.decode(suggestedName, "UTF-8")
+                                    } catch (_: Exception) {}
+                                    if (!suggestedName.contains(".") || suggestedName.endsWith(".bin", ignoreCase = true)) {
+                                        val inferredExt = when {
+                                            mimetype?.contains("json", ignoreCase = true) == true -> ".json"
+                                            mimetype?.contains("epub", ignoreCase = true) == true -> ".epub"
+                                            mimetype?.contains("pdf", ignoreCase = true) == true -> ".pdf"
+                                            else -> ".txt"
+                                        }
+                                        suggestedName = "novel_${System.currentTimeMillis()}$inferredExt"
+                                    }
+                                    val isDuplicate = DownloadHelper.doesFileExist(ctx, suggestedName)
+                                    pendingDownload = ChromePendingDownload(
+                                        url = url,
+                                        userAgent = userAgent,
+                                        contentDisposition = contentDisposition,
+                                        mimetype = mimetype,
+                                        fileName = suggestedName,
+                                        contentLength = contentLength,
+                                        isDuplicate = isDuplicate,
+                                        isBlob = true
+                                    )
                                     return@setDownloadListener
                                 }
 
-                                // In-App Download Manager (Google Chrome Style)
-                                DownloadHelper.downloadFromWeb(
-                                    context = ctx,
+                                var cleanFileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                                try {
+                                    cleanFileName = java.net.URLDecoder.decode(cleanFileName, "UTF-8")
+                                } catch (_: Exception) {}
+
+                                val isDuplicate = DownloadHelper.doesFileExist(ctx, cleanFileName)
+                                pendingDownload = ChromePendingDownload(
                                     url = url,
                                     userAgent = userAgent,
                                     contentDisposition = contentDisposition,
                                     mimetype = mimetype,
-                                    onDownloadStarted = { fileName ->
-                                        // Trigger download refresh
-                                    }
+                                    fileName = cleanFileName,
+                                    contentLength = contentLength,
+                                    isDuplicate = isDuplicate,
+                                    isBlob = false
                                 )
                             } catch (e: Exception) {
                                 e.printStackTrace()
@@ -1133,33 +1155,35 @@ fun WebCompanionScreen(
                                     })();
                                 """.trimIndent()
 
-                                view?.postDelayed({ view.evaluateJavascript(autoPlayScript, null) }, 300)
-                                view?.postDelayed({ view.evaluateJavascript(autoPlayScript, null) }, 1000)
-                                view?.postDelayed({ view.evaluateJavascript(autoPlayScript, null) }, 2500)
-                                view?.postDelayed({ view.evaluateJavascript(autoPlayScript, null) }, 5000)
+                                view?.postDelayed({ view.evaluateJavascript(autoPlayScript, null) }, 600)
                             }
 
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                 val reqUrl = request?.url?.toString() ?: return false
-                                // Intercept file download links that end with known extensions and prompt system chooser
+                                // Intercept file download links that end with known extensions and prompt Google Chrome confirmation dialog
                                 if (reqUrl.endsWith(".txt", ignoreCase = true) ||
                                     reqUrl.endsWith(".epub", ignoreCase = true) ||
                                     reqUrl.endsWith(".pdf", ignoreCase = true) ||
                                     reqUrl.endsWith(".zip", ignoreCase = true) ||
-                                    reqUrl.endsWith(".rar", ignoreCase = true)
+                                    reqUrl.endsWith(".rar", ignoreCase = true) ||
+                                    reqUrl.endsWith(".nvp", ignoreCase = true)
                                 ) {
+                                    var cleanFileName = URLUtil.guessFileName(reqUrl, null, null)
                                     try {
-                                        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(reqUrl)).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        val chooser = Intent.createChooser(browserIntent, "เลือกเบราว์เซอร์สำหรับดาวน์โหลดไฟล์...")
-                                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        ctx.startActivity(chooser)
-                                        Toast.makeText(ctx, "กำลังเปิดเบราว์เซอร์เพื่อดาวน์โหลด...", Toast.LENGTH_SHORT).show()
-                                        return true
-                                    } catch (e: Exception) {
-                                        return false
-                                    }
+                                        cleanFileName = java.net.URLDecoder.decode(cleanFileName, "UTF-8")
+                                    } catch (_: Exception) {}
+                                    val isDuplicate = DownloadHelper.doesFileExist(ctx, cleanFileName)
+                                    pendingDownload = ChromePendingDownload(
+                                        url = reqUrl,
+                                        userAgent = null,
+                                        contentDisposition = null,
+                                        mimetype = null,
+                                        fileName = cleanFileName,
+                                        contentLength = 0L,
+                                        isDuplicate = isDuplicate,
+                                        isBlob = false
+                                    )
+                                    return true
                                 }
                                 return false // Keep navigation inside webview
                             }
@@ -1269,4 +1293,140 @@ fun WebCompanionScreen(
             }
         )
     }
+
+    // Google Chrome Style Download Confirmation Dialog
+    if (pendingDownload != null) {
+        val pending = pendingDownload!!
+        val sizeFormatted = formatChromeDownloadSize(pending.contentLength)
+        val sizeSuffix = if (sizeFormatted.isNotBlank()) " ($sizeFormatted)" else ""
+
+        AlertDialog(
+            onDismissRequest = { pendingDownload = null },
+            containerColor = Color(0xFF28282D),
+            shape = RoundedCornerShape(26.dp),
+            title = {
+                Text(
+                    text = if (pending.isDuplicate) "ดาวน์โหลดไฟล์อีกครั้งไหม" else "ต้องการดาวน์โหลดไฟล์ไหม",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = Color.White
+                    )
+                )
+            },
+            text = {
+                Text(
+                    text = buildAnnotatedString {
+                        append("คุณต้องการดาวน์โหลด ")
+                        withStyle(
+                            style = SpanStyle(
+                                color = Color(0xFFD0BCFF),
+                                textDecoration = TextDecoration.Underline,
+                                fontWeight = FontWeight.Medium
+                            )
+                        ) {
+                            append(pending.fileName)
+                        }
+                        if (sizeSuffix.isNotBlank()) {
+                            append(sizeSuffix)
+                        }
+                        if (pending.isDuplicate) {
+                            append(" อีกครั้งใช่ไหม")
+                        } else {
+                            append(" ใช่ไหม")
+                        }
+                    },
+                    fontSize = 14.sp,
+                    color = Color(0xFFE6E1E5),
+                    lineHeight = 20.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val p = pending
+                        pendingDownload = null
+                        if (!p.base64Payload.isNullOrBlank()) {
+                            bridge.saveBase64FileInternal(
+                                p.base64Payload,
+                                p.mimetype ?: "application/octet-stream",
+                                p.fileName
+                            )
+                        } else if (p.isBlob) {
+                            webViewInstance?.evaluateJavascript("""
+                                (function() {
+                                    fetch('${p.url}')
+                                        .then(function(r) { return r.blob(); })
+                                        .then(function(blob) {
+                                            var reader = new FileReader();
+                                            reader.onloadend = function() {
+                                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.saveBase64File === 'function') {
+                                                    window.AndroidTtsBridge.saveBase64File(
+                                                        reader.result,
+                                                        blob.type || '${p.mimetype ?: "text/plain"}',
+                                                        '${p.fileName}'
+                                                    );
+                                                }
+                                            };
+                                            reader.readAsDataURL(blob);
+                                        })
+                                        .catch(function(err) {
+                                            console.error(err);
+                                        });
+                                })();
+                            """.trimIndent(), null)
+                        } else {
+                            DownloadHelper.downloadFromWeb(
+                                context = context,
+                                url = p.url,
+                                userAgent = p.userAgent,
+                                contentDisposition = p.contentDisposition,
+                                mimetype = p.mimetype
+                            )
+                        }
+                    }
+                ) {
+                    Text(
+                        text = if (pending.isDuplicate) "ดาวน์โหลดอีกครั้ง" else "ดาวน์โหลด",
+                        color = Color(0xFFD0BCFF),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDownload = null }) {
+                    Text(
+                        text = "ยกเลิก",
+                        color = Color(0xFFD0BCFF),
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+        )
+    }
 }
+
+data class ChromePendingDownload(
+    val url: String = "",
+    val userAgent: String? = null,
+    val contentDisposition: String? = null,
+    val mimetype: String? = null,
+    val fileName: String,
+    val contentLength: Long = 0L,
+    val isDuplicate: Boolean,
+    val isBlob: Boolean = false,
+    val base64Payload: String? = null
+)
+
+private fun formatChromeDownloadSize(bytes: Long): String {
+    if (bytes <= 0) return ""
+    return when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        bytes < 1024 * 1024 * 1024 -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+

@@ -224,6 +224,57 @@ object DownloadHelper {
         return@withContext false
     }
 
+    fun doesFileExist(context: Context, fileName: String): Boolean {
+        try {
+            val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: context.filesDir
+            val fileInApp = File(appDownloadDir, fileName)
+            if (fileInApp.exists()) return true
+
+            val publicDownloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (publicDownloadDir != null && File(publicDownloadDir, fileName).exists()) {
+                return true
+            }
+        } catch (_: Exception) {}
+        return false
+    }
+
+    suspend fun renameFile(context: Context, item: DownloadItem, newNameWithExt: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            if (!item.file.exists()) return@withContext false
+            val parentDir = item.file.parentFile ?: return@withContext false
+            val newFile = File(parentDir, newNameWithExt)
+            if (newFile.exists() && newFile.absolutePath != item.file.absolutePath) {
+                return@withContext false
+            }
+            val renamed = item.file.renameTo(newFile)
+            if (renamed) {
+                refreshDownloads(context)
+            }
+            return@withContext renamed
+        } catch (e: Exception) {
+            Log.e(TAG, "Error renaming file: ${e.message}", e)
+            return@withContext false
+        }
+    }
+
+    suspend fun deleteMultipleFiles(context: Context, items: List<DownloadItem>): Int = withContext(Dispatchers.IO) {
+        var count = 0
+        try {
+            items.forEach { item ->
+                if (item.file.exists() && item.file.delete()) {
+                    count++
+                }
+            }
+            if (count > 0) {
+                refreshDownloads(context)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error batch deleting files: ${e.message}", e)
+        }
+        return@withContext count
+    }
+
     suspend fun readFileContent(file: File): String = withContext(Dispatchers.IO) {
         try {
             if (file.exists() && file.canRead()) {

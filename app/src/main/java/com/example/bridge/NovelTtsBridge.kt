@@ -420,18 +420,9 @@ class NovelTtsBridge(
     @JavascriptInterface
     fun isAppBridgeActive(): Boolean = true
 
-    @JavascriptInterface
-    fun saveBase64File(base64Data: String?, mimeType: String?, fileName: String?) {
-        if (base64Data.isNullOrBlank()) return
-        val rawName = (fileName?.ifBlank { null } ?: "novel_${System.currentTimeMillis()}.txt")
-        val cleanFileName = rawName.replace("[/\\\\:*?\"<>|]".toRegex(), "_")
-        val cleanMime = mimeType?.ifBlank { null } ?: when {
-            cleanFileName.endsWith(".json", ignoreCase = true) -> "application/json"
-            cleanFileName.endsWith(".txt", ignoreCase = true) -> "text/plain"
-            cleanFileName.endsWith(".epub", ignoreCase = true) -> "application/epub+zip"
-            else -> "application/octet-stream"
-        }
+    var onDownloadConfirmationRequested: ((fileName: String, mimeType: String, base64Data: String) -> Unit)? = null
 
+    fun saveBase64FileInternal(base64Data: String, cleanMime: String, cleanFileName: String) {
         Thread {
             try {
                 val pureBase64 = if (base64Data.contains(",")) {
@@ -494,6 +485,29 @@ class NovelTtsBridge(
                 }
             }
         }.start()
+    }
+
+    @JavascriptInterface
+    fun saveBase64File(base64Data: String?, mimeType: String?, fileName: String?) {
+        if (base64Data.isNullOrBlank()) return
+        val rawName = (fileName?.ifBlank { null } ?: "novel_${System.currentTimeMillis()}.txt")
+        val cleanFileName = rawName.replace("[/\\\\:*?\"<>|]".toRegex(), "_")
+        val cleanMime = mimeType?.ifBlank { null } ?: when {
+            cleanFileName.endsWith(".json", ignoreCase = true) -> "application/json"
+            cleanFileName.endsWith(".txt", ignoreCase = true) -> "text/plain"
+            cleanFileName.endsWith(".epub", ignoreCase = true) -> "application/epub+zip"
+            cleanFileName.endsWith(".nvp", ignoreCase = true) -> "application/octet-stream"
+            else -> "application/octet-stream"
+        }
+
+        mainHandler.post {
+            val callback = onDownloadConfirmationRequested
+            if (callback != null) {
+                callback.invoke(cleanFileName, cleanMime, base64Data)
+            } else {
+                saveBase64FileInternal(base64Data, cleanMime, cleanFileName)
+            }
+        }
     }
 
     companion object {
