@@ -108,13 +108,13 @@ class NovelTtsBridge(
         }
     }
 
-    fun onResumeFromNotification() {
+    fun onResumeFromNotification(nativeAlreadyPlaying: Boolean = false) {
         simulateNativeTouchOnWebView()
         mainHandler.post {
             getWebView()?.evaluateJavascript("""
                 (function() {
                     if (window.__android_tts_resume && typeof window.__android_tts_resume === 'function') {
-                        return window.__android_tts_resume();
+                        return window.__android_tts_resume($nativeAlreadyPlaying);
                     }
                     return false;
                 })();
@@ -422,6 +422,62 @@ class NovelTtsBridge(
     fun isAppBridgeActive(): Boolean = true
 
     var onDownloadConfirmationRequested: ((fileName: String, mimeType: String, tempFilePath: String, fileSizeBytes: Long) -> Unit)? = null
+    var onDownloadStateChange: ((isActive: Boolean, fileName: String, message: String, bytesDone: Long, totalBytes: Long) -> Unit)? = null
+
+    private fun emitDownloadState(
+        isActive: Boolean,
+        fileName: String,
+        message: String = "",
+        bytesDone: Long = 0L,
+        totalBytes: Long = -1L
+    ) {
+        mainHandler.post {
+            onDownloadStateChange?.invoke(isActive, fileName, message, bytesDone, totalBytes)
+        }
+    }
+
+    @JavascriptInterface
+    fun notifyDownloadProgress(fileName: String?, bytesDone: Double, totalBytes: Double) {
+        val safeName = sanitizeFileName(fileName)
+        val done = bytesDone.toLong().coerceAtLeast(0L)
+        val total = if (totalBytes > 0) totalBytes.toLong() else -1L
+        emitDownloadState(true, safeName, "กำลังดาวน์โหลด...", done, total)
+    }
+
+    @JavascriptInterface
+    fun notifyDownloadError(fileName: String?, error: String?) {
+        val safeName = sanitizeFileName(fileName)
+        emitDownloadState(false, safeName, "", 0L, -1L)
+        mainHandler.post {
+            val detail = error?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""
+            Toast.makeText(context, "ดาวน์โหลดไม่สำเร็จ ($safeName)$detail", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun copyStreamWithProgress(
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        totalBytes: Long,
+        fileName: String,
+        message: String
+    ) {
+        val buffer = ByteArray(64 * 1024)
+        var bytesCopied = 0L
+        var lastEmitMs = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            output.write(buffer, 0, read)
+            bytesCopied += read
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastEmitMs >= 120L) {
+                lastEmitMs = now
+                emitDownloadState(true, fileName, message, bytesCopied, totalBytes)
+            }
+        }
+        output.flush()
+        emitDownloadState(true, fileName, message, bytesCopied, totalBytes.coerceAtLeast(bytesCopied))
+    }
 
     private fun getPendingDownloadsDir(): File {
         return File(context.cacheDir, "pending_downloads").apply {
@@ -451,6 +507,8 @@ class NovelTtsBridge(
     }
 
     private fun saveBytesToDownloads(bytes: ByteArray, cleanMime: String, safeName: String) {
+        val totalSize = bytes.size.toLong()
+        emitDownloadState(true, safeName, "กำลังบันทึกไฟล์...", 0L, totalSize)
         var savedToPublic = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
@@ -463,8 +521,9 @@ class NovelTtsBridge(
                 val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
                     context.contentResolver.openOutputStream(uri)?.use { os ->
-                        os.write(bytes)
-                        os.flush()
+                        bytes.inputStream().use { input ->
+                            copyStreamWithProgress(input, os, totalSize, safeName, "กำลังบันทึกไฟล์...")
+                        }
                     }
                     values.clear()
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -480,8 +539,9 @@ class NovelTtsBridge(
                 if (!downloadDir.exists()) downloadDir.mkdirs()
                 val targetFile = File(downloadDir, safeName)
                 FileOutputStream(targetFile).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
+                    bytes.inputStream().use { input ->
+                        copyStreamWithProgress(input, fos, totalSize, safeName, "กำลังบันทึกไฟล์...")
+                    }
                 }
                 savedToPublic = true
             } catch (eLegacy: Exception) {
@@ -496,13 +556,15 @@ class NovelTtsBridge(
             if (!appDownloadDir.exists()) appDownloadDir.mkdirs()
             val appTarget = File(appDownloadDir, safeName)
             FileOutputStream(appTarget).use { fos ->
-                fos.write(bytes)
-                fos.flush()
+                bytes.inputStream().use { input ->
+                    copyStreamWithProgress(input, fos, totalSize, safeName, "กำลังบันทึกไฟล์...")
+                }
             }
         }
 
         com.example.data.download.DownloadHelper.refreshDownloads(context)
 
+        emitDownloadState(false, safeName, "", totalSize, totalSize)
         mainHandler.post {
             Toast.makeText(context, "ดาวน์โหลดไฟล์สำเร็จ: $safeName", Toast.LENGTH_SHORT).show()
         }
@@ -512,9 +574,15 @@ class NovelTtsBridge(
         val safeName = sanitizeFileName(cleanFileName)
         Thread {
             val tempFile = File(tempFilePath)
+            val totalSize = if (tempFile.exists()) tempFile.length() else -1L
+            emitDownloadState(true, safeName, "กำลังบันทึกไฟล์...", 0L, totalSize)
+            mainHandler.post {
+                Toast.makeText(context, "กำลังดาวน์โหลด: $safeName", Toast.LENGTH_SHORT).show()
+            }
             try {
                 val pendingDir = getPendingDownloadsDir().canonicalFile
                 if (!tempFile.exists() || tempFile.canonicalFile.parentFile != pendingDir) {
+                    emitDownloadState(false, safeName, "", 0L, -1L)
                     mainHandler.post {
                         Toast.makeText(context, "ไม่พบไฟล์ชั่วคราว กรุณากดดาวน์โหลดใหม่อีกครั้ง", Toast.LENGTH_SHORT).show()
                     }
@@ -533,9 +601,8 @@ class NovelTtsBridge(
                         if (uri != null) {
                             context.contentResolver.openOutputStream(uri)?.use { os ->
                                 tempFile.inputStream().use { input ->
-                                    input.copyTo(os)
+                                    copyStreamWithProgress(input, os, totalSize, safeName, "กำลังบันทึกไฟล์...")
                                 }
-                                os.flush()
                             }
                             values.clear()
                             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -552,8 +619,7 @@ class NovelTtsBridge(
                         val targetFile = File(downloadDir, safeName)
                         tempFile.inputStream().use { input ->
                             FileOutputStream(targetFile).use { fos ->
-                                input.copyTo(fos)
-                                fos.flush()
+                                copyStreamWithProgress(input, fos, totalSize, safeName, "กำลังบันทึกไฟล์...")
                             }
                         }
                         savedToPublic = true
@@ -568,18 +634,19 @@ class NovelTtsBridge(
                     val appTarget = File(appDownloadDir, safeName)
                     tempFile.inputStream().use { input ->
                         FileOutputStream(appTarget).use { fos ->
-                            input.copyTo(fos)
-                            fos.flush()
+                            copyStreamWithProgress(input, fos, totalSize, safeName, "กำลังบันทึกไฟล์...")
                         }
                     }
                 }
 
                 com.example.data.download.DownloadHelper.refreshDownloads(context)
+                emitDownloadState(false, safeName, "", totalSize, totalSize)
                 mainHandler.post {
                     Toast.makeText(context, "ดาวน์โหลดไฟล์สำเร็จ: $safeName", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 Log.e("NovelTtsBridge", "Commit pending file error", e)
+                emitDownloadState(false, safeName, "", 0L, -1L)
                 mainHandler.post {
                     Toast.makeText(context, "เกิดข้อผิดพลาดในการบันทึกไฟล์: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
                 }
@@ -606,6 +673,9 @@ class NovelTtsBridge(
 
     fun saveBase64FileInternal(base64Data: String, cleanMime: String, cleanFileName: String) {
         val safeName = sanitizeFileName(cleanFileName)
+        val pureLen = if (base64Data.contains(",")) base64Data.length - base64Data.indexOf(',') - 1 else base64Data.length
+        val estBytes = ((pureLen.toLong() * 3L) / 4L).coerceAtLeast(0L)
+        emitDownloadState(true, safeName, "กำลังบันทึกไฟล์...", 0L, estBytes)
         Thread {
             try {
                 val pureBase64 = if (base64Data.contains(",")) {
@@ -617,6 +687,7 @@ class NovelTtsBridge(
                 saveBytesToDownloads(bytes, cleanMime, safeName)
             } catch (e: Exception) {
                 Log.e("NovelTtsBridge", "Error saving base64 file", e)
+                emitDownloadState(false, safeName, "", 0L, -1L)
                 mainHandler.post {
                     Toast.makeText(context, "เกิดข้อผิดพลาดในการบันทึกไฟล์: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
                 }
@@ -643,6 +714,11 @@ class NovelTtsBridge(
             return
         }
 
+        val pureLen = if (base64Data.contains(",")) base64Data.length - base64Data.indexOf(',') - 1 else base64Data.length
+        val estBytes = ((pureLen.toLong() * 3L) / 4L).coerceAtLeast(0L)
+        // Notify immediately so users know the file is being prepared before the confirmation dialog appears
+        emitDownloadState(true, cleanFileName, "กำลังเตรียมไฟล์ดาวน์โหลด...", 0L, estBytes)
+
         // Decode off the main thread into a temp cache file so large files never sit in Compose UI state RAM
         Thread {
             try {
@@ -663,12 +739,14 @@ class NovelTtsBridge(
                 val bytes = Base64.decode(pureBase64, Base64.DEFAULT)
                 val tempFile = File(pendingDir, "pending_${System.currentTimeMillis()}_$cleanFileName")
                 FileOutputStream(tempFile).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
+                    bytes.inputStream().use { input ->
+                        copyStreamWithProgress(input, fos, bytes.size.toLong(), cleanFileName, "กำลังเตรียมไฟล์ดาวน์โหลด...")
+                    }
                 }
                 val fileSize = tempFile.length()
 
                 mainHandler.post {
+                    onDownloadStateChange?.invoke(false, cleanFileName, "", fileSize, fileSize)
                     val callback = onDownloadConfirmationRequested
                     if (callback != null) {
                         callback.invoke(cleanFileName, cleanMime, tempFile.absolutePath, fileSize)
@@ -678,6 +756,7 @@ class NovelTtsBridge(
                 }
             } catch (e: Exception) {
                 Log.e("NovelTtsBridge", "Error staging base64 download", e)
+                emitDownloadState(false, cleanFileName, "", 0L, -1L)
                 mainHandler.post {
                     Toast.makeText(context, "ไม่สามารถเตรียมไฟล์ดาวน์โหลดได้: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
                 }
@@ -704,8 +783,8 @@ class NovelTtsBridge(
             activeBridge?.onPrevFromNotification()
         }
 
-        fun notifyPlayResumeFromService() {
-            activeBridge?.onResumeFromNotification()
+        fun notifyPlayResumeFromService(nativeAlreadyPlaying: Boolean = false) {
+            activeBridge?.onResumeFromNotification(nativeAlreadyPlaying)
         }
 
         fun notifyPauseFromService() {
@@ -1308,18 +1387,25 @@ class NovelTtsBridge(
                                 synth.speaking = true;
                                 isProcessingQueue = false;
                                 const activeId = window.__android_active_utterance_id || window.__last_active_utterance_id;
-                                if (window.__android_speech_queue && window.__android_speech_queue.length > 0) {
-                                    window.__android_process_next_queue();
+                                if (!window.__suppress_resume_bridge) {
+                                    if (window.__android_speech_queue && window.__android_speech_queue.length > 0) {
+                                        window.__android_process_next_queue();
+                                    } else if (activeId) {
+                                        const utt = (window.__android_tts_utterances || {})[activeId];
+                                        if (utt) {
+                                            dispatchUtteranceEvent(utt, 'resume');
+                                        }
+                                    }
+                                    if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.resumeFromWeb === 'function') {
+                                        window.AndroidTtsBridge.resumeFromWeb();
+                                    } else if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.resume === 'function') {
+                                        window.AndroidTtsBridge.resume();
+                                    }
                                 } else if (activeId) {
                                     const utt = (window.__android_tts_utterances || {})[activeId];
                                     if (utt) {
                                         dispatchUtteranceEvent(utt, 'resume');
                                     }
-                                }
-                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.resumeFromWeb === 'function') {
-                                    window.AndroidTtsBridge.resumeFromWeb();
-                                } else if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.resume === 'function') {
-                                    window.AndroidTtsBridge.resume();
                                 }
                             } catch(e) {}
                         }
@@ -1606,7 +1692,11 @@ class NovelTtsBridge(
                     }
 
                     // 6. Unified Notification Control Actions for all engines (Device, Google, Microsoft)
-                    window.__android_tts_resume = function() {
+                    window.__android_tts_resume = function(nativeAlreadyPlaying) {
+                        const prevSuppress = !!window.__suppress_resume_bridge;
+                        if (nativeAlreadyPlaying) {
+                            window.__suppress_resume_bridge = true;
+                        }
                         try {
                             // 1. Direct explicit API on window.reader or global handleResume
                             if (window.reader && typeof window.reader.resume === 'function') {
@@ -1617,25 +1707,27 @@ class NovelTtsBridge(
                                 try { window.__mediaSessionHandlers['play'](); } catch(e){}
                             }
 
-                            // 2. Direct HTML5 audio resume fallback (Online TTS)
-                            if (window.__active_html5_audio && window.__active_html5_audio.paused) {
-                                window.__active_html5_audio.play().catch(() => {});
-                            }
-                            document.querySelectorAll('audio').forEach(a => {
-                                if (a.paused && a.src) {
-                                    a.play().catch(() => {});
+                            // 2. Direct HTML5 audio resume fallback (Online TTS only — never wake stray <audio> while Device TTS is active)
+                            if (!nativeAlreadyPlaying && (window.__is_online_tts_active || window.__active_html5_audio)) {
+                                if (window.__active_html5_audio && window.__active_html5_audio.paused) {
+                                    window.__active_html5_audio.play().catch(() => {});
                                 }
-                            });
+                                document.querySelectorAll('audio').forEach(a => {
+                                    if (a.paused && a.src) {
+                                        a.play().catch(() => {});
+                                    }
+                                });
+                            }
 
                             // 3. Resume SpeechSynthesis state & process queue (Device TTS only)
                             if (!window.__is_online_tts_active && !window.__active_html5_audio) {
-                                isProcessingQueue = false;
                                 if (window.speechSynthesis) {
                                     window.speechSynthesis.paused = false;
                                     window.speechSynthesis.speaking = true;
                                 }
                                 const resumeUttId = window.__android_active_utterance_id || window.__last_active_utterance_id;
-                                if (window.__android_speech_queue && window.__android_speech_queue.length > 0) {
+                                if (!nativeAlreadyPlaying && window.__android_speech_queue && window.__android_speech_queue.length > 0) {
+                                    isProcessingQueue = false;
                                     window.__android_process_next_queue();
                                 } else if (resumeUttId) {
                                     const utt = (window.__android_tts_utterances || {})[resumeUttId];
@@ -1645,11 +1737,12 @@ class NovelTtsBridge(
                                 }
                             }
 
-
                             return true;
                         } catch(e) {
                             console.error("Resume error", e);
                             return false;
+                        } finally {
+                            window.__suppress_resume_bridge = prevSuppress;
                         }
                     };
 

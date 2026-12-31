@@ -126,7 +126,8 @@ object DownloadHelper {
         contentDisposition: String? = null,
         mimetype: String? = null,
         preferredFileName: String? = null,
-        onDownloadStarted: ((fileName: String) -> Unit)? = null
+        onDownloadStarted: ((fileName: String) -> Unit)? = null,
+        onDownloadEnqueued: ((downloadId: Long, fileName: String) -> Unit)? = null
     ): Boolean {
         try {
             var guessedName = preferredFileName?.takeIf { it.isNotBlank() }
@@ -172,7 +173,7 @@ object DownloadHelper {
                     }
                 }
 
-                try {
+                val enqueuedId = try {
                     downloadManager.enqueue(request)
                 } catch (ePublic: Exception) {
                     Log.w(TAG, "Public DownloadManager destination failed, falling back to app dir: ${ePublic.message}")
@@ -192,7 +193,8 @@ object DownloadHelper {
                     downloadManager.enqueue(fallbackRequest)
                 }
                 onDownloadStarted?.invoke(cleanFileName)
-                Toast.makeText(context, "เริ่มดาวน์โหลด: $cleanFileName", Toast.LENGTH_SHORT).show()
+                onDownloadEnqueued?.invoke(enqueuedId, cleanFileName)
+                Toast.makeText(context, "กำลังดาวน์โหลด: $cleanFileName", Toast.LENGTH_SHORT).show()
                 refreshDownloads(context)
                 return true
             }

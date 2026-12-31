@@ -50,4 +50,32 @@ class NovelPreferences(context: Context) {
     var neverTranslateSites: Set<String>
         get() = prefs.getStringSet("key_never_translate_sites", emptySet())?.toSet() ?: emptySet()
         set(value) = prefs.edit().putStringSet("key_never_translate_sites", value.toSet()).apply()
+
+    var notificationLayoutItems: String?
+        get() = prefs.getString("key_notif_layout_items", null)
+        set(value) {
+            if (value == null) {
+                prefs.edit().remove("key_notif_layout_items").apply()
+            } else {
+                prefs.edit().putString("key_notif_layout_items", value).apply()
+            }
+        }
+
+    var notificationButtonSize: String
+        get() = prefs.getString("key_notif_button_size", com.example.service.NotificationButtonSize.NORMAL.key)
+            ?: com.example.service.NotificationButtonSize.NORMAL.key
+        set(value) = prefs.edit().putString("key_notif_button_size", value).apply()
+
+    fun getNotificationLayoutConfig(): com.example.service.NotificationLayoutConfig =
+        com.example.service.NotificationLayoutConfig.parse(
+            rawItems = notificationLayoutItems,
+            rawSize = notificationButtonSize
+        )
+
+    fun saveNotificationLayoutConfig(config: com.example.service.NotificationLayoutConfig) {
+        prefs.edit()
+            .putString("key_notif_layout_items", config.serializeItems())
+            .putString("key_notif_button_size", config.buttonSize.key)
+            .apply()
+    }
 }

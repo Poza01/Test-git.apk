@@ -2,10 +2,12 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
@@ -30,6 +32,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,6 +62,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BatteryAlert
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.ElectricBolt
@@ -70,6 +78,7 @@ import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -81,6 +90,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -166,7 +176,13 @@ fun WebCompanionScreen(
     var showChromeMenu by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
     var showTranslateSettingsDialog by remember { mutableStateOf(false) }
+    var showNotifLayoutEditor by remember { mutableStateOf(false) }
     var pendingDownload by remember { mutableStateOf<ChromePendingDownload?>(null) }
+    var activeDownloadFileName by remember { mutableStateOf<String?>(null) }
+    var activeDownloadMessage by remember { mutableStateOf("กำลังดาวน์โหลด...") }
+    var activeDownloadBytesDone by remember { mutableStateOf(0L) }
+    var activeDownloadTotalBytes by remember { mutableStateOf(-1L) }
+    var activeDownloadId by remember { mutableStateOf<Long?>(null) }
     var contextMenuData by remember { mutableStateOf<WebContextMenuData?>(null) }
 
     val currentHost = remember(currentUrl) {
@@ -234,6 +250,48 @@ fun WebCompanionScreen(
         }
     }
 
+    // Safety timeout: Hide active download banner after 60 seconds if a download never reports completion
+    LaunchedEffect(activeDownloadFileName) {
+        if (activeDownloadFileName != null) {
+            delay(60000)
+            activeDownloadFileName = null
+            activeDownloadBytesDone = 0L
+            activeDownloadTotalBytes = -1L
+            activeDownloadId = null
+        }
+    }
+
+    // Poll DownloadManager for real-time MB & percentage progress on HTTP downloads
+    LaunchedEffect(activeDownloadId) {
+        val dlId = activeDownloadId ?: return@LaunchedEffect
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return@LaunchedEffect
+        while (activeDownloadId == dlId) {
+            try {
+                val cursor = dm.query(DownloadManager.Query().setFilterById(dlId))
+                cursor?.use { c ->
+                    if (c.moveToFirst()) {
+                        val bytesIdx = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                        val totalIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                        val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                        val downloaded = if (bytesIdx >= 0) c.getLong(bytesIdx) else 0L
+                        val total = if (totalIdx >= 0) c.getLong(totalIdx) else -1L
+                        val status = if (statusIdx >= 0) c.getInt(statusIdx) else DownloadManager.STATUS_RUNNING
+                        if (downloaded >= 0L) activeDownloadBytesDone = downloaded
+                        if (total > 0L) activeDownloadTotalBytes = total
+                        if (status == DownloadManager.STATUS_SUCCESSFUL || status == DownloadManager.STATUS_FAILED) {
+                            activeDownloadId = null
+                            activeDownloadFileName = null
+                            activeDownloadBytesDone = 0L
+                            activeDownloadTotalBytes = -1L
+                            return@LaunchedEffect
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+            delay(400)
+        }
+    }
+
     LaunchedEffect(service, webViewInstance) {
         bridge.attachServiceListener()
         webViewInstance?.evaluateJavascript("""
@@ -261,6 +319,19 @@ fun WebCompanionScreen(
                 isBlob = false,
                 tempFilePath = tempFilePath
             )
+        }
+
+        bridge.onDownloadStateChange = { isActive, fileName, message, bytesDone, totalBytes ->
+            if (isActive) {
+                activeDownloadFileName = fileName
+                activeDownloadMessage = message.ifBlank { "กำลังดาวน์โหลด..." }
+                activeDownloadBytesDone = bytesDone
+                activeDownloadTotalBytes = totalBytes
+            } else if (activeDownloadFileName == null || activeDownloadFileName == fileName) {
+                activeDownloadFileName = null
+                activeDownloadBytesDone = 0L
+                activeDownloadTotalBytes = -1L
+            }
         }
 
         bridge.onTranslationStatusChange = { status, value ->
@@ -301,8 +372,34 @@ fun WebCompanionScreen(
     }
 
     DisposableEffect(Unit) {
+        val downloadCompleteReceiver = object : BroadcastReceiver() {
+            override fun onReceive(recvContext: Context?, intent: Intent?) {
+                if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+                val finishedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+                if (finishedId != -1L && finishedId == activeDownloadId) {
+                    val finishedName = activeDownloadFileName ?: "ไฟล์"
+                    activeDownloadId = null
+                    activeDownloadFileName = null
+                    DownloadHelper.refreshDownloads(context)
+                    Toast.makeText(context, "ดาวน์โหลดไฟล์สำเร็จ: $finishedName", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context,
+                downloadCompleteReceiver,
+                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        } catch (_: Exception) {}
+
         onDispose {
+            try {
+                context.unregisterReceiver(downloadCompleteReceiver)
+            } catch (_: Exception) {}
             bridge.onDownloadConfirmationRequested = null
+            bridge.onDownloadStateChange = null
             bridge.onTranslationStatusChange = null
             bridge.discardPendingFile(pendingDownload?.tempFilePath)
             filePathCallback?.onReceiveValue(null)
@@ -830,6 +927,38 @@ fun WebCompanionScreen(
                                 onNavigateToVoiceSettings()
                             },
                             modifier = Modifier.testTag("chrome_menu_voice_settings")
+                        )
+
+                        // ปรับแต่งปุ่มแจ้งเตือน (Notification Button Layout Editor)
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = "ปรับแต่งปุ่มแจ้งเตือน",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = "ลากย้าย เพิ่ม หรือเอาปุ่มออกได้อิสระ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF9CA3AF),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = "ปรับแต่งปุ่มแจ้งเตือน",
+                                    tint = AmberPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            onClick = {
+                                showChromeMenu = false
+                                showNotifLayoutEditor = true
+                            },
+                            modifier = Modifier.testTag("chrome_menu_notif_layout")
                         )
 
                         // 7. ล็อกแอพทำงานพื้นหลัง (HyperOS / Android Guide)
@@ -1500,6 +1629,129 @@ fun WebCompanionScreen(
                     .fillMaxSize()
                     .testTag("novel_webview")
             )
+
+            // Floating Chrome-style "กำลังดาวน์โหลด..." banner so users always know a download is running
+            androidx.compose.animation.AnimatedVisibility(
+                visible = activeDownloadFileName != null,
+                enter = slideInVertically { -it } + fadeIn(),
+                exit = slideOutVertically { -it } + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF28282D),
+                    shadowElevation = 8.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Color(0xFF8AB4F8).copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .testTag("active_download_banner")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF8AB4F8),
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            val hasTotal = activeDownloadTotalBytes > 0L
+                            val progressFraction = if (hasTotal) {
+                                (activeDownloadBytesDone.toFloat() / activeDownloadTotalBytes.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                -1f
+                            }
+                            val sizeProgressLabel = when {
+                                hasTotal && activeDownloadBytesDone >= 0L -> {
+                                    val pct = (progressFraction * 100f).toInt().coerceIn(0, 100)
+                                    val doneText = formatChromeDownloadSize(activeDownloadBytesDone).ifBlank { "0 B" }
+                                    val totalText = formatChromeDownloadSize(activeDownloadTotalBytes)
+                                    "$doneText / $totalText ($pct%)"
+                                }
+                                activeDownloadBytesDone > 0L -> formatChromeDownloadSize(activeDownloadBytesDone)
+                                else -> ""
+                            }
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = activeDownloadMessage,
+                                        color = Color(0xFF8AB4F8),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                    if (sizeProgressLabel.isNotBlank()) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = sizeProgressLabel,
+                                            color = Color(0xFFE8EAED),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                activeDownloadFileName?.let { name ->
+                                    Text(
+                                        text = name,
+                                        color = Color(0xFF9AA0A6),
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    activeDownloadFileName = null
+                                    activeDownloadBytesDone = 0L
+                                    activeDownloadTotalBytes = -1L
+                                    activeDownloadId = null
+                                },
+                                modifier = Modifier.testTag("dismiss_download_banner")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "ปิดแถบสถานะดาวน์โหลด",
+                                    tint = Color(0xFF9AA0A6),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        if (activeDownloadTotalBytes > 0L) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    (activeDownloadBytesDone.toFloat() / activeDownloadTotalBytes.toFloat()).coerceIn(0f, 1f)
+                                },
+                                color = Color(0xFF8AB4F8),
+                                trackColor = Color(0xFF3C4043),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = Color(0xFF8AB4F8),
+                                trackColor = Color(0xFF3C4043),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Bottom-anchored Google Chrome-style Translation Strip
@@ -1694,6 +1946,19 @@ fun WebCompanionScreen(
         )
     }
 
+    if (showNotifLayoutEditor) {
+        com.example.ui.components.NotificationLayoutEditorDialog(
+            initialConfig = prefs.getNotificationLayoutConfig(),
+            onSave = { updated ->
+                prefs.saveNotificationLayoutConfig(updated)
+                service?.refreshNotification()
+                showNotifLayoutEditor = false
+                Toast.makeText(context, "บันทึกและอัปเดตแถบแจ้งเตือนแล้ว", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showNotifLayoutEditor = false }
+        )
+    }
+
     if (showDownloadsSheet) {
         DownloadsSheet(
             onDismiss = { showDownloadsSheet = false },
@@ -1759,46 +2024,116 @@ fun WebCompanionScreen(
                         val p = pending
                         pendingDownload = null
                         if (!p.tempFilePath.isNullOrBlank()) {
+                            activeDownloadFileName = p.fileName
+                            activeDownloadMessage = "กำลังบันทึกไฟล์..."
+                            activeDownloadBytesDone = 0L
+                            activeDownloadTotalBytes = p.contentLength.takeIf { it > 0L } ?: -1L
                             bridge.commitPendingFile(
                                 p.tempFilePath,
                                 p.mimetype ?: "application/octet-stream",
                                 p.fileName
                             )
                         } else if (p.isBlob) {
+                            activeDownloadFileName = p.fileName
+                            activeDownloadMessage = "กำลังดาวน์โหลด..."
+                            activeDownloadBytesDone = 0L
+                            activeDownloadTotalBytes = p.contentLength.takeIf { it > 0L } ?: -1L
+                            Toast.makeText(context, "กำลังดาวน์โหลด: ${p.fileName}", Toast.LENGTH_SHORT).show()
                             val quotedUrl = JSONObject.quote(p.url)
                             val quotedMime = JSONObject.quote(p.mimetype ?: "text/plain")
                             val quotedName = JSONObject.quote(p.fileName)
+                            val hintTotal = if (p.contentLength > 0L) p.contentLength else -1L
                             webViewInstance?.evaluateJavascript("""
                                 (function() {
+                                    var fallbackTotal = $hintTotal;
                                     fetch($quotedUrl)
-                                        .then(function(r) { return r.blob(); })
+                                        .then(function(r) {
+                                            if (!r.ok) throw new Error('HTTP ' + r.status);
+                                            var headerLen = parseInt(r.headers.get('content-length') || '0', 10);
+                                            var total = (headerLen > 0) ? headerLen : fallbackTotal;
+                                            if (r.body && typeof r.body.getReader === 'function') {
+                                                var readerStream = r.body.getReader();
+                                                var chunks = [];
+                                                var received = 0;
+                                                var lastReport = 0;
+                                                function pump() {
+                                                    return readerStream.read().then(function(res) {
+                                                        if (res.done) {
+                                                            return new Blob(chunks, { type: r.headers.get('content-type') || $quotedMime });
+                                                        }
+                                                        if (res.value) {
+                                                            chunks.push(res.value);
+                                                            received += res.value.byteLength;
+                                                            var now = Date.now();
+                                                            if (now - lastReport >= 140) {
+                                                                lastReport = now;
+                                                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.notifyDownloadProgress === 'function') {
+                                                                    window.AndroidTtsBridge.notifyDownloadProgress($quotedName, received, total);
+                                                                }
+                                                            }
+                                                        }
+                                                        return pump();
+                                                    });
+                                                }
+                                                return pump();
+                                            }
+                                            return r.blob();
+                                        })
                                         .then(function(blob) {
+                                            if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.notifyDownloadProgress === 'function') {
+                                                window.AndroidTtsBridge.notifyDownloadProgress($quotedName, blob.size, blob.size);
+                                            }
                                             var reader = new FileReader();
+                                            reader.onerror = function() {
+                                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.notifyDownloadError === 'function') {
+                                                    window.AndroidTtsBridge.notifyDownloadError($quotedName, 'อ่านข้อมูลไฟล์ไม่สำเร็จ');
+                                                }
+                                            };
                                             reader.onloadend = function() {
-                                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.saveConfirmedBase64File === 'function') {
+                                                if (reader.result && window.AndroidTtsBridge && typeof window.AndroidTtsBridge.saveConfirmedBase64File === 'function') {
                                                     window.AndroidTtsBridge.saveConfirmedBase64File(
                                                         reader.result,
                                                         blob.type || $quotedMime,
                                                         $quotedName
                                                     );
+                                                } else if (!reader.result && window.AndroidTtsBridge && typeof window.AndroidTtsBridge.notifyDownloadError === 'function') {
+                                                    window.AndroidTtsBridge.notifyDownloadError($quotedName, 'ไม่พบข้อมูลไฟล์');
                                                 }
                                             };
                                             reader.readAsDataURL(blob);
                                         })
                                         .catch(function(err) {
                                             console.error(err);
+                                            if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.notifyDownloadError === 'function') {
+                                                window.AndroidTtsBridge.notifyDownloadError($quotedName, err && err.message ? err.message : '');
+                                            }
                                         });
                                 })();
                             """.trimIndent(), null)
                         } else {
-                            DownloadHelper.downloadFromWeb(
+                            activeDownloadFileName = p.fileName
+                            activeDownloadMessage = "กำลังดาวน์โหลด..."
+                            activeDownloadBytesDone = 0L
+                            activeDownloadTotalBytes = p.contentLength.takeIf { it > 0L } ?: -1L
+                            val started = DownloadHelper.downloadFromWeb(
                                 context = context,
                                 url = p.url,
                                 userAgent = p.userAgent,
                                 contentDisposition = p.contentDisposition,
                                 mimetype = p.mimetype,
-                                preferredFileName = p.fileName
+                                preferredFileName = p.fileName,
+                                onDownloadEnqueued = { downloadId, fileName ->
+                                    activeDownloadId = downloadId
+                                    activeDownloadFileName = fileName
+                                    activeDownloadMessage = "กำลังดาวน์โหลด..."
+                                }
                             )
+                            if (!started) {
+                                activeDownloadFileName = null
+                                activeDownloadBytesDone = 0L
+                                activeDownloadTotalBytes = -1L
+                                activeDownloadId = null
+                            }
                         }
                     }
                 ) {

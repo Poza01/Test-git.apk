@@ -82,6 +82,9 @@ fun VoiceSettingsScreen(
     var downloadProgress by remember { mutableStateOf(0f) }
     var updateInfo by remember { mutableStateOf<com.example.update.UpdateInfo?>(null) }
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+    val prefs = remember { com.example.data.NovelPreferences(context) }
+    var notifLayoutConfig by remember { mutableStateOf(prefs.getNotificationLayoutConfig()) }
+    var showNotifLayoutEditor by remember { mutableStateOf(false) }
 
     // Catch hardware back button or gesture to return to web reader
     BackHandler(onBack = onNavigateBack)
@@ -208,6 +211,14 @@ fun VoiceSettingsScreen(
                     )
                 }
             }
+        }
+
+        // Notification Button Layout Customizer Card
+        item {
+            com.example.ui.components.NotificationLayoutPreviewCard(
+                config = notifLayoutConfig,
+                onEditClick = { showNotifLayoutEditor = true }
+            )
         }
 
         // Action Card: Open System ROM TTS Settings
@@ -542,6 +553,20 @@ fun VoiceSettingsScreen(
         item {
             Spacer(modifier = Modifier.height(40.dp))
         }
+    }
+
+    if (showNotifLayoutEditor) {
+        com.example.ui.components.NotificationLayoutEditorDialog(
+            initialConfig = notifLayoutConfig,
+            onSave = { updated ->
+                notifLayoutConfig = updated
+                prefs.saveNotificationLayoutConfig(updated)
+                service?.refreshNotification()
+                showNotifLayoutEditor = false
+                Toast.makeText(context, "บันทึกและอัปเดตแถบแจ้งเตือนแล้ว", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showNotifLayoutEditor = false }
+        )
     }
 }
 }

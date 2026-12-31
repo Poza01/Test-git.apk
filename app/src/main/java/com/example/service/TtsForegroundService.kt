@@ -68,6 +68,46 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     private var webIdleJob: kotlinx.coroutines.Job? = null
     @Volatile
     private var isUserPaused: Boolean = false
+    private var lastAppliedRate: Float? = null
+    private var lastAppliedPitch: Float? = null
+    @Volatile
+    private var lastNotificationResumeMs: Long = 0L
+    @Volatile
+    private var activeSpeakingText: String? = null
+    @Volatile
+    private var activeSpeakingUtteranceId: String? = null
+    @Volatile
+    private var lastAliasUtteranceId: Pair<String, String>? = null
+
+    private fun isPlaceholderSpeechText(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return true
+        return trimmed in PLACEHOLDER_SPEECH_STRINGS ||
+            PLACEHOLDER_LOADING_REGEX.matches(trimmed)
+    }
+
+    private fun resolveEmittedUtteranceId(utteranceId: String?): String? {
+        if (utteranceId.isNullOrBlank()) return utteranceId
+        val alias = lastAliasUtteranceId
+        return if (alias != null && utteranceId == alias.first) {
+            "web_utt_${alias.second}"
+        } else {
+            utteranceId
+        }
+    }
+
+    private fun applySpeechParamsIfNeeded(rate: Float, pitch: Float) {
+        val cleanRate = rate.coerceIn(0.5f, 2.5f)
+        val cleanPitch = pitch.coerceIn(0.5f, 1.8f)
+        if (lastAppliedRate != cleanRate) {
+            tts?.setSpeechRate(cleanRate)
+            lastAppliedRate = cleanRate
+        }
+        if (lastAppliedPitch != cleanPitch) {
+            tts?.setPitch(cleanPitch)
+            lastAppliedPitch = cleanPitch
+        }
+    }
 
     data class WebSpeechHistoryItem(val text: String, val title: String, val utteranceId: String)
     private val webSpeechHistory = mutableListOf<WebSpeechHistoryItem>()
@@ -221,8 +261,9 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
 
             val initialRate = prefs.defaultRate.coerceIn(0.5f, 2.5f)
             val initialPitch = prefs.defaultPitch.coerceIn(0.5f, 1.8f)
-            tts?.setSpeechRate(initialRate)
-            tts?.setPitch(initialPitch)
+            lastAppliedRate = null
+            lastAppliedPitch = null
+            applySpeechParamsIfNeeded(initialRate, initialPitch)
 
             _playbackState.update { current ->
                 current.copy(
@@ -251,12 +292,13 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     private fun setupUtteranceListener() {
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
+                val emittedId = resolveEmittedUtteranceId(utteranceId)
                 serviceScope.launch {
                     isUserPaused = false
                     _playbackState.update { it.copy(isPlaying = true, isPaused = false) }
                     updateForegroundNotification()
-                    if (!utteranceId.isNullOrBlank()) {
-                        onUtteranceEvent?.invoke("onstart", utteranceId)
+                    if (!emittedId.isNullOrBlank()) {
+                        onUtteranceEvent?.invoke("onstart", emittedId)
                     }
                 }
             }
@@ -266,14 +308,21 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                     Log.d(TAG, "Ignoring onDone because user is paused: $utteranceId")
                     return
                 }
+                val emittedId = resolveEmittedUtteranceId(utteranceId)
+                val expectedRawId = activeSpeakingUtteranceId
+                if (utteranceId == lastAliasUtteranceId?.first) {
+                    lastAliasUtteranceId = null
+                }
                 // Dispatch ondone to WebView immediately with ZERO coroutine latency
-                if (!utteranceId.isNullOrBlank()) {
-                    onUtteranceEvent?.invoke("ondone", utteranceId)
+                if (!emittedId.isNullOrBlank()) {
+                    onUtteranceEvent?.invoke("ondone", emittedId)
                 }
                 serviceScope.launch {
-                    if (utteranceId?.startsWith("web_utt_") == true) {
+                    if (emittedId?.startsWith("web_utt_") == true) {
                         val expectedId = "web_utt_$currentWebUtteranceId"
-                        if (utteranceId == expectedId) {
+                        if (emittedId == expectedId || utteranceId == expectedRawId) {
+                            activeSpeakingText = null
+                            activeSpeakingUtteranceId = null
                             webIdleJob?.cancel()
                             webIdleJob = serviceScope.launch {
                                 // Wait 8 seconds of continuous silence before marking as idle/stopped
@@ -291,28 +340,35 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
             }
 
             override fun onError(utteranceId: String?) {
-                Log.w(TAG, "Utterance error: $utteranceId, currentWebUtteranceId=$currentWebUtteranceId, isUserPaused=$isUserPaused")
+                val emittedId = resolveEmittedUtteranceId(utteranceId)
+                val expectedRawId = activeSpeakingUtteranceId
+                Log.w(TAG, "Utterance error: $utteranceId (emitted=$emittedId), currentWebUtteranceId=$currentWebUtteranceId, isUserPaused=$isUserPaused")
                 // If the error was triggered by pausing the playback (tts.stop()), do NOT treat as fatal error!
                 if (isUserPaused || _playbackState.value.isPaused) {
                     Log.d(TAG, "Ignoring onError for paused utterance: $utteranceId")
-                    if (!utteranceId.isNullOrBlank()) {
-                        onUtteranceEvent?.invoke("onpause", utteranceId)
+                    if (!emittedId.isNullOrBlank()) {
+                        onUtteranceEvent?.invoke("onpause", emittedId)
                     }
                     return
                 }
 
-                if (utteranceId?.startsWith("web_utt_") == true) {
+                if (emittedId?.startsWith("web_utt_") == true) {
                     val expectedId = "web_utt_$currentWebUtteranceId"
-                    if (utteranceId != expectedId) {
+                    if (emittedId != expectedId && utteranceId != expectedRawId) {
                         Log.d(TAG, "Ignoring onError for flushed utterance: $utteranceId")
                         return
                     }
                 }
+                if (utteranceId == lastAliasUtteranceId?.first) {
+                    lastAliasUtteranceId = null
+                }
+                activeSpeakingText = null
+                activeSpeakingUtteranceId = null
                 serviceScope.launch {
-                    if (!utteranceId.isNullOrBlank()) {
-                        onUtteranceEvent?.invoke("onerror", utteranceId)
+                    if (!emittedId.isNullOrBlank()) {
+                        onUtteranceEvent?.invoke("onerror", emittedId)
                     }
-                    if (utteranceId?.startsWith("web_utt_") == true) {
+                    if (emittedId?.startsWith("web_utt_") == true) {
                         webIdleJob?.cancel()
                         _playbackState.update { it.copy(isPlaying = false, isPaused = false) }
                         updateForegroundNotification()
@@ -323,10 +379,11 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
             }
 
             override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                val emittedId = resolveEmittedUtteranceId(utteranceId)
                 Log.d(TAG, "Utterance stopped/interrupted: $utteranceId, interrupted=$interrupted, isUserPaused=$isUserPaused")
                 if (isUserPaused || _playbackState.value.isPaused) {
-                    if (!utteranceId.isNullOrBlank()) {
-                        onUtteranceEvent?.invoke("onpause", utteranceId)
+                    if (!emittedId.isNullOrBlank()) {
+                        onUtteranceEvent?.invoke("onpause", emittedId)
                     }
                 }
             }
@@ -429,29 +486,49 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
             )
         }
 
-        startAsForegroundService()
-        updateForegroundNotification()
-
         val currentRate = _playbackState.value.speechRate.takeIf { it in 0.5f..2.5f } ?: prefs.defaultRate
         val currentPitch = _playbackState.value.speechPitch.takeIf { it in 0.5f..1.8f } ?: prefs.defaultPitch
-        tts?.setSpeechRate(currentRate)
-        tts?.setPitch(currentPitch)
+        applySpeechParamsIfNeeded(currentRate, currentPitch)
 
         if (cleanText.any { it in '\u0E00'..'\u0E7F' } &&
             tts?.voice?.locale?.language?.equals("th", ignoreCase = true) != true
         ) {
             try {
                 tts?.language = Locale("th", "TH")
-                _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
+                _playbackState.value.selectedVoiceName?.let { vName ->
+                    if (tts?.voice?.name != vName) setVoice(vName)
+                }
             } catch (e: Exception) {}
         }
 
+        val elapsedSinceNotifResume = android.os.SystemClock.elapsedRealtime() - lastNotificationResumeMs
+        if (elapsedSinceNotifResume < 1200L &&
+            _playbackState.value.isPlaying &&
+            !isUserPaused &&
+            activeSpeakingText == cleanText &&
+            !activeSpeakingUtteranceId.isNullOrBlank()
+        ) {
+            // Notification resume already started speaking this exact text; avoid QUEUE_FLUSH syllable cut-off.
+            lastAliasUtteranceId = activeSpeakingUtteranceId!! to webUtteranceId
+            currentWebUtteranceId = webUtteranceId
+            Log.d(TAG, "Skipping duplicate speakFromWeb right after notification resume: $webUtteranceId")
+            return
+        }
+
         val utteranceId = "web_utt_$webUtteranceId"
+        lastAliasUtteranceId = null
+        activeSpeakingText = cleanText
+        activeSpeakingUtteranceId = utteranceId
         tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+
+        // Start/update foreground notification right after dispatching speech (avoids duplicate notify)
+        startAsForegroundService()
     }
 
     fun onWebAudioStarted(title: String, text: String, engineName: String) {
         val isDeviceTts = engineName.contains("Device", ignoreCase = true) || engineName.contains("ในเครื่อง", ignoreCase = true)
+        val safeTitle = title.trim().takeIf { it.isNotBlank() && !isPlaceholderSpeechText(it) }
+        val safeText = text.trim().takeIf { it.isNotBlank() && !isPlaceholderSpeechText(it) }
         webIdleJob?.cancel()
         if (isDeviceTts) {
             currentAudioSourceType = AudioSourceType.WEB_SPEECH_API
@@ -461,13 +538,12 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                 it.copy(
                     isPlaying = true,
                     isPaused = false,
-                    chapterTitle = title.ifBlank { "กำลังอ่านนิยาย" },
-                    currentText = text.ifBlank { "กำลังเล่นเสียง..." },
+                    chapterTitle = safeTitle ?: it.chapterTitle.ifBlank { "กำลังอ่านนิยาย" },
+                    currentText = safeText ?: it.currentText,
                     engineName = "เสียงในเครื่อง (Device TTS)"
                 )
             }
             startAsForegroundService()
-            updateForegroundNotification()
             return
         }
 
@@ -481,14 +557,13 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
             it.copy(
                 isPlaying = true,
                 isPaused = false,
-                chapterTitle = title.ifBlank { "กำลังอ่านนิยาย" },
-                currentText = text.ifBlank { "กำลังเล่นเสียง..." },
+                chapterTitle = safeTitle ?: it.chapterTitle.ifBlank { "กำลังอ่านนิยาย" },
+                currentText = safeText ?: it.currentText,
                 engineName = engineName.ifBlank { "Google / Microsoft TTS" }
             )
         }
         startAsForegroundService()
         startWebStreamKeepAlive()
-        updateForegroundNotification()
     }
 
     fun onWebAudioPaused() {
@@ -562,6 +637,10 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     fun pause() {
         isUserPaused = true
         isWebAudioPlaying = false
+        lastNotificationResumeMs = 0L
+        activeSpeakingText = null
+        activeSpeakingUtteranceId = null
+        lastAliasUtteranceId = null
         webIdleJob?.cancel()
         stopWebStreamKeepAlive()
         if (tts?.isSpeaking == true) {
@@ -585,9 +664,8 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         isUserPaused = false
         val state = _playbackState.value
         webIdleJob?.cancel()
-        startAsForegroundService()
         _playbackState.update { it.copy(isPlaying = true, isPaused = false) }
-        updateForegroundNotification()
+        startAsForegroundService()
 
         when (currentAudioSourceType) {
             AudioSourceType.LOCAL_DOCUMENT -> {
@@ -611,20 +689,31 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                 // Device TTS (Web Speech API)
                 val rate = _playbackState.value.speechRate.takeIf { it in 0.5f..2.5f } ?: prefs.defaultRate
                 val pitch = _playbackState.value.speechPitch.takeIf { it in 0.5f..1.8f } ?: prefs.defaultPitch
-                tts?.setSpeechRate(rate)
-                tts?.setPitch(pitch)
-                _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
+                applySpeechParamsIfNeeded(rate, pitch)
+                _playbackState.value.selectedVoiceName?.let { vName ->
+                    if (tts?.voice?.name != vName) setVoice(vName)
+                }
 
                 val textToSpeak = when {
-                    state.currentText.isNotBlank() && state.currentText != "กำลังเล่นเสียง..." -> state.currentText
+                    !isPlaceholderSpeechText(state.currentText) -> state.currentText.trim()
                     webSpeechHistory.isNotEmpty() -> {
-                        val item = webSpeechHistory.getOrNull(webHistoryIndex) ?: webSpeechHistory.last()
-                        currentWebUtteranceId = item.utteranceId
-                        item.text
+                        val candidateIndex = webHistoryIndex.coerceIn(0, webSpeechHistory.lastIndex)
+                        val foundIndex = (candidateIndex downTo 0).firstOrNull {
+                            !isPlaceholderSpeechText(webSpeechHistory[it].text)
+                        }
+                        if (foundIndex != null) {
+                            webHistoryIndex = foundIndex
+                            val item = webSpeechHistory[foundIndex]
+                            currentWebUtteranceId = item.utteranceId
+                            item.text.trim()
+                        } else {
+                            ""
+                        }
                     }
                     else -> ""
                 }
 
+                var nativeAlreadyPlaying = false
                 if (textToSpeak.isNotBlank()) {
                     val uttId = currentWebUtteranceId ?: "0"
                     val utteranceId = "web_utt_$uttId"
@@ -643,35 +732,54 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                             _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
                         } catch (e: Exception) {}
                     }
+                    lastNotificationResumeMs = android.os.SystemClock.elapsedRealtime()
+                    lastAliasUtteranceId = null
+                    activeSpeakingText = textToSpeak
+                    activeSpeakingUtteranceId = utteranceId
                     tts?.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                    nativeAlreadyPlaying = true
                 }
-                com.example.bridge.NovelTtsBridge.notifyPlayResumeFromService()
+                com.example.bridge.NovelTtsBridge.notifyPlayResumeFromService(nativeAlreadyPlaying)
             }
         }
     }
 
     fun resumeFromWeb() {
+        val elapsedSinceNotifResume = android.os.SystemClock.elapsedRealtime() - lastNotificationResumeMs
+        if (elapsedSinceNotifResume < 800L && _playbackState.value.isPlaying && !isUserPaused) {
+            Log.d(TAG, "Ignoring bounce-back resumeFromWeb right after notification resume")
+            return
+        }
         isUserPaused = false
         currentAudioSourceType = AudioSourceType.WEB_SPEECH_API
         isWebAudioPlaying = false
         val state = _playbackState.value
         webIdleJob?.cancel()
-        startAsForegroundService()
         _playbackState.update { it.copy(isPlaying = true, isPaused = false, engineName = "เสียงในเครื่อง (Device TTS)") }
-        updateForegroundNotification()
+        startAsForegroundService()
 
         val rate = _playbackState.value.speechRate.takeIf { it in 0.5f..2.5f } ?: prefs.defaultRate
         val pitch = _playbackState.value.speechPitch.takeIf { it in 0.5f..1.8f } ?: prefs.defaultPitch
-        tts?.setSpeechRate(rate)
-        tts?.setPitch(pitch)
-        _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
+        applySpeechParamsIfNeeded(rate, pitch)
+        _playbackState.value.selectedVoiceName?.let { vName ->
+            if (tts?.voice?.name != vName) setVoice(vName)
+        }
 
         val textToSpeak = when {
-            state.currentText.isNotBlank() && state.currentText != "กำลังเล่นเสียง..." -> state.currentText
+            !isPlaceholderSpeechText(state.currentText) -> state.currentText.trim()
             webSpeechHistory.isNotEmpty() -> {
-                val item = webSpeechHistory.getOrNull(webHistoryIndex) ?: webSpeechHistory.last()
-                currentWebUtteranceId = item.utteranceId
-                item.text
+                val candidateIndex = webHistoryIndex.coerceIn(0, webSpeechHistory.lastIndex)
+                val foundIndex = (candidateIndex downTo 0).firstOrNull {
+                    !isPlaceholderSpeechText(webSpeechHistory[it].text)
+                }
+                if (foundIndex != null) {
+                    webHistoryIndex = foundIndex
+                    val item = webSpeechHistory[foundIndex]
+                    currentWebUtteranceId = item.utteranceId
+                    item.text.trim()
+                } else {
+                    ""
+                }
             }
             else -> ""
         }
@@ -694,6 +802,9 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                     _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
                 } catch (e: Exception) {}
             }
+            lastAliasUtteranceId = null
+            activeSpeakingText = textToSpeak
+            activeSpeakingUtteranceId = utteranceId
             tts?.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }
         // Do NOT call notifyPlayResumeFromService() here because web initiated the resume
@@ -703,6 +814,10 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         if (currentAudioSourceType == AudioSourceType.WEB_AUDIO_STREAM) return
         isUserPaused = true
         isWebAudioPlaying = false
+        lastNotificationResumeMs = 0L
+        activeSpeakingText = null
+        activeSpeakingUtteranceId = null
+        lastAliasUtteranceId = null
         webIdleJob?.cancel()
         stopWebStreamKeepAlive()
         if (tts?.isSpeaking == true) {
@@ -719,6 +834,10 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         }
         isUserPaused = false
         isWebAudioPlaying = false
+        lastNotificationResumeMs = 0L
+        activeSpeakingText = null
+        activeSpeakingUtteranceId = null
+        lastAliasUtteranceId = null
         webIdleJob?.cancel()
         stopWebStreamKeepAlive()
         tts?.stop()
@@ -734,6 +853,10 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     fun stop() {
         isUserPaused = false
         isWebAudioPlaying = false
+        lastNotificationResumeMs = 0L
+        activeSpeakingText = null
+        activeSpeakingUtteranceId = null
+        lastAliasUtteranceId = null
         webIdleJob?.cancel()
         stopWebStreamKeepAlive()
         tts?.stop()
@@ -831,6 +954,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     fun setSpeechRate(rate: Float) {
         val cleanRate = rate.coerceIn(0.5f, 2.5f)
         tts?.setSpeechRate(cleanRate)
+        lastAppliedRate = cleanRate
         prefs.defaultRate = cleanRate
         _playbackState.update { it.copy(speechRate = cleanRate) }
     }
@@ -838,6 +962,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     fun setSpeechPitch(pitch: Float) {
         val cleanPitch = pitch.coerceIn(0.5f, 1.8f)
         tts?.setPitch(cleanPitch)
+        lastAppliedPitch = cleanPitch
         prefs.defaultPitch = cleanPitch
         _playbackState.update { it.copy(speechPitch = cleanPitch) }
     }
@@ -889,6 +1014,68 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
+    fun refreshNotification() {
+        updateForegroundNotification()
+    }
+
+    private fun bindNotificationSlot(
+        views: RemoteViews,
+        slotId: Int,
+        item: NotificationItemType?,
+        isPlaying: Boolean,
+        buttonSize: NotificationButtonSize,
+        pendingPrev: PendingIntent,
+        pendingPlayPause: PendingIntent,
+        pendingNext: PendingIntent,
+        pendingStop: PendingIntent
+    ) {
+        if (item == null || item == NotificationItemType.TEXT) {
+            views.setViewVisibility(slotId, View.GONE)
+            return
+        }
+        views.setViewVisibility(slotId, View.VISIBLE)
+
+        val isPlay = item == NotificationItemType.PLAY_PAUSE
+        val sizeDp = if (isPlay) buttonSize.playButtonDp else buttonSize.buttonDp
+        val padPx = (buttonSize.paddingDp * resources.displayMetrics.density).toInt()
+        views.setViewPadding(slotId, padPx, padPx, padPx, padPx)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            views.setViewLayoutWidth(slotId, sizeDp.toFloat(), android.util.TypedValue.COMPLEX_UNIT_DIP)
+            views.setViewLayoutHeight(slotId, sizeDp.toFloat(), android.util.TypedValue.COMPLEX_UNIT_DIP)
+        }
+
+        when (item) {
+            NotificationItemType.PREV -> {
+                views.setInt(slotId, "setBackgroundResource", R.drawable.bg_notif_btn_glass)
+                views.setImageViewResource(slotId, R.drawable.ic_notif_prev)
+                views.setContentDescription(slotId, "ย้อนกลับ")
+                views.setOnClickPendingIntent(slotId, pendingPrev)
+            }
+            NotificationItemType.PLAY_PAUSE -> {
+                views.setInt(slotId, "setBackgroundResource", R.drawable.bg_notif_play_amber)
+                views.setImageViewResource(
+                    slotId,
+                    if (isPlaying) R.drawable.ic_notif_pause_dark else R.drawable.ic_notif_play_dark
+                )
+                views.setContentDescription(slotId, if (isPlaying) "พัก" else "เล่น")
+                views.setOnClickPendingIntent(slotId, pendingPlayPause)
+            }
+            NotificationItemType.NEXT -> {
+                views.setInt(slotId, "setBackgroundResource", R.drawable.bg_notif_btn_glass)
+                views.setImageViewResource(slotId, R.drawable.ic_notif_next)
+                views.setContentDescription(slotId, "ถัดไป")
+                views.setOnClickPendingIntent(slotId, pendingNext)
+            }
+            NotificationItemType.STOP -> {
+                views.setInt(slotId, "setBackgroundResource", R.drawable.bg_notif_btn_glass)
+                views.setImageViewResource(slotId, R.drawable.ic_notif_stop)
+                views.setContentDescription(slotId, "หยุด")
+                views.setOnClickPendingIntent(slotId, pendingStop)
+            }
+            NotificationItemType.TEXT -> Unit
+        }
+    }
+
     private fun buildNotification(): Notification {
         val state = _playbackState.value
         val title = state.chapterTitle.ifBlank { "เครื่องเล่นเสียงนิยาย" }
@@ -928,19 +1115,62 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         val stopIntent = Intent(this, TtsForegroundService::class.java).apply { action = ACTION_STOP }
         val pendingStop = PendingIntent.getService(this, 4, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
+        val layoutConfig = prefs.getNotificationLayoutConfig()
+
         return try {
             val isPlaying = state.isPlaying
             val compactViews = RemoteViews(packageName, R.layout.notification_custom_player).apply {
                 setTextViewText(R.id.txt_notif_title, title)
                 setTextViewText(R.id.txt_notif_subtitle, paraInfo)
-                setImageViewResource(
-                    R.id.btn_notif_play_pause,
-                    if (isPlaying) R.drawable.ic_notif_pause_dark else R.drawable.ic_notif_play_dark
+
+                val leftSlots = intArrayOf(
+                    R.id.notif_slot_left_0,
+                    R.id.notif_slot_left_1,
+                    R.id.notif_slot_left_2,
+                    R.id.notif_slot_left_3
                 )
-                setOnClickPendingIntent(R.id.btn_notif_prev, pendingPrev)
-                setOnClickPendingIntent(R.id.btn_notif_play_pause, pendingPlayPause)
-                setOnClickPendingIntent(R.id.btn_notif_next, pendingNext)
-                setOnClickPendingIntent(R.id.btn_notif_stop, pendingStop)
+                val rightSlots = intArrayOf(
+                    R.id.notif_slot_right_0,
+                    R.id.notif_slot_right_1,
+                    R.id.notif_slot_right_2,
+                    R.id.notif_slot_right_3
+                )
+
+                val showText = layoutConfig.showText
+                setViewVisibility(R.id.notif_info_block, if (showText) View.VISIBLE else View.GONE)
+                setViewVisibility(R.id.notif_left_spacer, if (showText) View.GONE else View.VISIBLE)
+                setViewVisibility(R.id.notif_right_spacer, if (showText) View.GONE else View.VISIBLE)
+
+                val leftButtons = layoutConfig.leftButtons
+                val rightButtons = layoutConfig.rightButtons
+
+                leftSlots.forEachIndexed { idx, slotId ->
+                    bindNotificationSlot(
+                        views = this,
+                        slotId = slotId,
+                        item = leftButtons.getOrNull(idx),
+                        isPlaying = isPlaying,
+                        buttonSize = layoutConfig.buttonSize,
+                        pendingPrev = pendingPrev,
+                        pendingPlayPause = pendingPlayPause,
+                        pendingNext = pendingNext,
+                        pendingStop = pendingStop
+                    )
+                }
+                rightSlots.forEachIndexed { idx, slotId ->
+                    bindNotificationSlot(
+                        views = this,
+                        slotId = slotId,
+                        item = rightButtons.getOrNull(idx),
+                        isPlaying = isPlaying,
+                        buttonSize = layoutConfig.buttonSize,
+                        pendingPrev = pendingPrev,
+                        pendingPlayPause = pendingPlayPause,
+                        pendingNext = pendingNext,
+                        pendingStop = pendingStop
+                    )
+                }
+
                 setOnClickPendingIntent(R.id.notif_root, pendingContentIntent)
             }
 
@@ -1053,5 +1283,26 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         const val ACTION_PREV = "com.example.noveltts.ACTION_PREV"
         const val ACTION_NEXT = "com.example.noveltts.ACTION_NEXT"
         const val ACTION_STOP = "com.example.noveltts.ACTION_STOP"
+
+        private val PLACEHOLDER_SPEECH_STRINGS = setOf(
+            "กำลังเล่นเสียง...",
+            "กำลังเล่นเสียง…",
+            "กำลังเล่นเสียง",
+            "กำลังอ่านนิยาย",
+            "กำลังอ่านนิยาย...",
+            "กำลังอ่านนิยายเว็บ",
+            "กำลังโหลด...",
+            "กำลังโหลด…",
+            "กำลังโหลด",
+            "กำลังเตรียมเสียง...",
+            "กำลังเตรียมเสียง",
+            "กำลังสร้างเสียง...",
+            "กำลังสร้างเสียง",
+            "กำลังประมวลผล...",
+            "พร้อมอ่านเสียงภาษาไทยเบื้องหลัง",
+            "ไม่ได้เล่น",
+            "อ่านนิยายเว็บ"
+        )
+        private val PLACEHOLDER_LOADING_REGEX = Regex("^กำลัง.{0,20}(\\.{2,}|…)$")
     }
 }

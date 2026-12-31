@@ -6,19 +6,78 @@
     android:minHeight="56dp"
     android:orientation="horizontal"
     android:background="@drawable/bg_notif_card"
-    android:paddingLeft="10dp"
-    android:paddingRight="10dp"
+    android:paddingLeft="8dp"
+    android:paddingRight="8dp"
     android:paddingTop="6dp"
     android:paddingBottom="6dp"
     android:gravity="center_vertical">
 
+    <!-- Leading spacer shown only when title/text block is hidden to center buttons -->
+    <FrameLayout
+        android:id="@+id/notif_left_spacer"
+        android:layout_width="0dp"
+        android:layout_height="1dp"
+        android:layout_weight="1"
+        android:visibility="gone" />
+
+    <!-- Left Button Slots (placed before text, or all buttons when text is hidden) -->
+    <ImageView
+        android:id="@+id/notif_slot_left_0"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="gone"
+        android:contentDescription="ปุ่มแจ้งเตือน" />
+
+    <ImageView
+        android:id="@+id/notif_slot_left_1"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="gone"
+        android:contentDescription="ปุ่มแจ้งเตือน" />
+
+    <ImageView
+        android:id="@+id/notif_slot_left_2"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="gone"
+        android:contentDescription="ปุ่มแจ้งเตือน" />
+
+    <ImageView
+        android:id="@+id/notif_slot_left_3"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="gone"
+        android:contentDescription="ปุ่มแจ้งเตือน" />
+
     <!-- Title and Content Info -->
     <LinearLayout
+        android:id="@+id/notif_info_block"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
         android:orientation="vertical"
-        android:paddingRight="6dp">
+        android:paddingLeft="4dp"
+        android:paddingRight="4dp">
 
         <TextView
             android:id="@+id/txt_notif_title"
@@ -43,59 +102,65 @@
             android:ellipsize="end" />
     </LinearLayout>
 
-    <!-- Playback Control Buttons -->
-    <LinearLayout
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:gravity="center_vertical">
+    <!-- Right Button Slots (placed after text) -->
+    <ImageView
+        android:id="@+id/notif_slot_right_0"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:src="@drawable/ic_notif_prev"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="visible"
+        android:contentDescription="ย้อนกลับ" />
 
-        <!-- Previous Button -->
-        <ImageView
-            android:id="@+id/btn_notif_prev"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:background="@drawable/bg_notif_btn_glass"
-            android:src="@drawable/ic_notif_prev"
-            android:padding="7dp"
-            android:scaleType="centerInside"
-            android:contentDescription="ย้อนกลับ" />
+    <ImageView
+        android:id="@+id/notif_slot_right_1"
+        android:layout_width="36dp"
+        android:layout_height="36dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_play_amber"
+        android:src="@drawable/ic_notif_pause_dark"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="visible"
+        android:contentDescription="เล่นหรือพัก" />
 
-        <!-- Play / Pause Main Button -->
-        <ImageView
-            android:id="@+id/btn_notif_play_pause"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
-            android:layout_marginLeft="6dp"
-            android:background="@drawable/bg_notif_play_amber"
-            android:src="@drawable/ic_notif_pause_dark"
-            android:padding="7dp"
-            android:scaleType="centerInside"
-            android:contentDescription="เล่นหรือพัก" />
+    <ImageView
+        android:id="@+id/notif_slot_right_2"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:src="@drawable/ic_notif_next"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="visible"
+        android:contentDescription="ถัดไป" />
 
-        <!-- Next Button -->
-        <ImageView
-            android:id="@+id/btn_notif_next"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginLeft="6dp"
-            android:background="@drawable/bg_notif_btn_glass"
-            android:src="@drawable/ic_notif_next"
-            android:padding="7dp"
-            android:scaleType="centerInside"
-            android:contentDescription="ถัดไป" />
+    <ImageView
+        android:id="@+id/notif_slot_right_3"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
+        android:layout_marginLeft="3dp"
+        android:layout_marginRight="3dp"
+        android:background="@drawable/bg_notif_btn_glass"
+        android:src="@drawable/ic_notif_stop"
+        android:padding="7dp"
+        android:scaleType="centerInside"
+        android:visibility="visible"
+        android:contentDescription="หยุด" />
 
-        <!-- Stop / Close Button -->
-        <ImageView
-            android:id="@+id/btn_notif_stop"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginLeft="6dp"
-            android:background="@drawable/bg_notif_btn_glass"
-            android:src="@drawable/ic_notif_stop"
-            android:padding="7dp"
-            android:scaleType="centerInside"
-            android:contentDescription="หยุด" />
-    </LinearLayout>
+    <!-- Trailing spacer shown only when title/text block is hidden to center buttons -->
+    <FrameLayout
+        android:id="@+id/notif_right_spacer"
+        android:layout_width="0dp"
+        android:layout_height="1dp"
+        android:layout_weight="1"
+        android:visibility="gone" />
 
 </LinearLayout>
