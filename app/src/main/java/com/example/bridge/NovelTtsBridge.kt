@@ -39,7 +39,7 @@ class NovelTtsBridge(
         val service = getService() ?: TtsForegroundService.instance ?: return
         service.onUtteranceEvent = { event, utteranceId ->
             val cleanId = utteranceId.removePrefix("web_utt_")
-            val js = "if (window.__android_tts_callback) { window.__android_tts_callback('$event', '$cleanId'); }"
+            val js = "if (window.__android_tts_callback) { window.__android_tts_callback(${JSONObject.quote(event)}, ${JSONObject.quote(cleanId)}); }"
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 getWebView()?.evaluateJavascript(js, null)
             } else {
@@ -213,12 +213,13 @@ class NovelTtsBridge(
         }
     }
 
-    fun translatePage(targetLang: String = "th") {
+    fun translatePage(targetLang: String = "th", force: Boolean = false, sourceLang: String = "auto") {
+        val cleanSource = sourceLang.ifBlank { "auto" }
         mainHandler.post {
             val js = """
                 (function() {
                     if (typeof window.__chrome_translate_to === 'function') {
-                        window.__chrome_translate_to('$targetLang');
+                        window.__chrome_translate_to(${JSONObject.quote(targetLang)}, $force, ${JSONObject.quote(cleanSource)});
                     }
                 })();
             """.trimIndent()
@@ -420,9 +421,191 @@ class NovelTtsBridge(
     @JavascriptInterface
     fun isAppBridgeActive(): Boolean = true
 
-    var onDownloadConfirmationRequested: ((fileName: String, mimeType: String, base64Data: String) -> Unit)? = null
+    var onDownloadConfirmationRequested: ((fileName: String, mimeType: String, tempFilePath: String, fileSizeBytes: Long) -> Unit)? = null
+
+    private fun getPendingDownloadsDir(): File {
+        return File(context.cacheDir, "pending_downloads").apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    private fun sanitizeFileName(rawName: String?): String {
+        val fallback = "novel_${System.currentTimeMillis()}.txt"
+        val cleaned = (rawName?.ifBlank { null } ?: fallback)
+            .replace("[/\\\\:*?\"<>|\\x00-\\x1F]".toRegex(), "_")
+            .replace("..", "_")
+            .trim(' ', '.')
+        return cleaned.ifBlank { fallback }
+    }
+
+    private fun inferMimeType(fileName: String, mimeType: String?): String {
+        return mimeType?.ifBlank { null } ?: when {
+            fileName.endsWith(".json", ignoreCase = true) -> "application/json"
+            fileName.endsWith(".txt", ignoreCase = true) -> "text/plain"
+            fileName.endsWith(".epub", ignoreCase = true) -> "application/epub+zip"
+            fileName.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+            fileName.endsWith(".zip", ignoreCase = true) -> "application/zip"
+            fileName.endsWith(".nvp", ignoreCase = true) -> "application/octet-stream"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun saveBytesToDownloads(bytes: ByteArray, cleanMime: String, safeName: String) {
+        var savedToPublic = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, cleanMime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    context.contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(bytes)
+                        os.flush()
+                    }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    context.contentResolver.update(uri, values, null, null)
+                    savedToPublic = true
+                }
+            } catch (eMedia: Exception) {
+                Log.w("NovelTtsBridge", "MediaStore save failed, falling back to app dir: ${eMedia.message}")
+            }
+        } else {
+            try {
+                val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!downloadDir.exists()) downloadDir.mkdirs()
+                val targetFile = File(downloadDir, safeName)
+                FileOutputStream(targetFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                }
+                savedToPublic = true
+            } catch (eLegacy: Exception) {
+                Log.w("NovelTtsBridge", "Public download save failed, falling back to app dir: ${eLegacy.message}")
+            }
+        }
+
+        // Fallback to app-specific download dir only if public Downloads save failed
+        // (avoids creating duplicate files shown twice in DownloadsSheet)
+        if (!savedToPublic) {
+            val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            if (!appDownloadDir.exists()) appDownloadDir.mkdirs()
+            val appTarget = File(appDownloadDir, safeName)
+            FileOutputStream(appTarget).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+        }
+
+        com.example.data.download.DownloadHelper.refreshDownloads(context)
+
+        mainHandler.post {
+            Toast.makeText(context, "ดาวน์โหลดไฟล์สำเร็จ: $safeName", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun commitPendingFile(tempFilePath: String, cleanMime: String, cleanFileName: String) {
+        val safeName = sanitizeFileName(cleanFileName)
+        Thread {
+            val tempFile = File(tempFilePath)
+            try {
+                val pendingDir = getPendingDownloadsDir().canonicalFile
+                if (!tempFile.exists() || tempFile.canonicalFile.parentFile != pendingDir) {
+                    mainHandler.post {
+                        Toast.makeText(context, "ไม่พบไฟล์ชั่วคราว กรุณากดดาวน์โหลดใหม่อีกครั้ง", Toast.LENGTH_SHORT).show()
+                    }
+                    return@Thread
+                }
+                var savedToPublic = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, cleanMime)
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) {
+                            context.contentResolver.openOutputStream(uri)?.use { os ->
+                                tempFile.inputStream().use { input ->
+                                    input.copyTo(os)
+                                }
+                                os.flush()
+                            }
+                            values.clear()
+                            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            context.contentResolver.update(uri, values, null, null)
+                            savedToPublic = true
+                        }
+                    } catch (eMedia: Exception) {
+                        Log.w("NovelTtsBridge", "MediaStore commit failed, falling back to app dir: ${eMedia.message}")
+                    }
+                } else {
+                    try {
+                        val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        if (!downloadDir.exists()) downloadDir.mkdirs()
+                        val targetFile = File(downloadDir, safeName)
+                        tempFile.inputStream().use { input ->
+                            FileOutputStream(targetFile).use { fos ->
+                                input.copyTo(fos)
+                                fos.flush()
+                            }
+                        }
+                        savedToPublic = true
+                    } catch (eLegacy: Exception) {
+                        Log.w("NovelTtsBridge", "Public commit failed, falling back to app dir: ${eLegacy.message}")
+                    }
+                }
+
+                if (!savedToPublic) {
+                    val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+                    if (!appDownloadDir.exists()) appDownloadDir.mkdirs()
+                    val appTarget = File(appDownloadDir, safeName)
+                    tempFile.inputStream().use { input ->
+                        FileOutputStream(appTarget).use { fos ->
+                            input.copyTo(fos)
+                            fos.flush()
+                        }
+                    }
+                }
+
+                com.example.data.download.DownloadHelper.refreshDownloads(context)
+                mainHandler.post {
+                    Toast.makeText(context, "ดาวน์โหลดไฟล์สำเร็จ: $safeName", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Log.e("NovelTtsBridge", "Commit pending file error", e)
+                mainHandler.post {
+                    Toast.makeText(context, "เกิดข้อผิดพลาดในการบันทึกไฟล์: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                try {
+                    if (tempFile.exists()) tempFile.delete()
+                } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    fun discardPendingFile(tempFilePath: String?) {
+        if (tempFilePath.isNullOrBlank()) return
+        Thread {
+            try {
+                val pendingDir = getPendingDownloadsDir().canonicalFile
+                val tempFile = File(tempFilePath)
+                if (tempFile.exists() && tempFile.canonicalFile.parentFile == pendingDir) {
+                    tempFile.delete()
+                }
+            } catch (_: Exception) {}
+        }.start()
+    }
 
     fun saveBase64FileInternal(base64Data: String, cleanMime: String, cleanFileName: String) {
+        val safeName = sanitizeFileName(cleanFileName)
         Thread {
             try {
                 val pureBase64 = if (base64Data.contains(",")) {
@@ -431,55 +614,9 @@ class NovelTtsBridge(
                     base64Data
                 }
                 val bytes = Base64.decode(pureBase64, Base64.DEFAULT)
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, cleanFileName)
-                        put(MediaStore.MediaColumns.MIME_TYPE, cleanMime)
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                    val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    if (uri != null) {
-                        context.contentResolver.openOutputStream(uri)?.use { os ->
-                            os.write(bytes)
-                            os.flush()
-                        }
-                        values.clear()
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                        context.contentResolver.update(uri, values, null, null)
-                    }
-                } else {
-                    val downloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (!downloadDir.exists()) downloadDir.mkdirs()
-                    val targetFile = File(downloadDir, cleanFileName)
-                    FileOutputStream(targetFile).use { fos ->
-                        fos.write(bytes)
-                        fos.flush()
-                    }
-                }
-
-                // Also save to app-specific download directory for reliable in-app downloads manager
-                try {
-                    val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    if (appDownloadDir != null) {
-                        if (!appDownloadDir.exists()) appDownloadDir.mkdirs()
-                        val appTarget = File(appDownloadDir, cleanFileName)
-                        FileOutputStream(appTarget).use { fos ->
-                            fos.write(bytes)
-                            fos.flush()
-                        }
-                    }
-                    com.example.data.download.DownloadHelper.refreshDownloads(context)
-                } catch (eApp: Exception) {
-                    Log.w("NovelTtsBridge", "App download copy error: ${eApp.message}")
-                }
-
-                mainHandler.post {
-                    Toast.makeText(context, "ดาวน์โหลดไฟล์สำเร็จ: $cleanFileName", Toast.LENGTH_SHORT).show()
-                }
+                saveBytesToDownloads(bytes, cleanMime, safeName)
             } catch (e: Exception) {
-                e.printStackTrace()
+                Log.e("NovelTtsBridge", "Error saving base64 file", e)
                 mainHandler.post {
                     Toast.makeText(context, "เกิดข้อผิดพลาดในการบันทึกไฟล์: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
                 }
@@ -488,26 +625,64 @@ class NovelTtsBridge(
     }
 
     @JavascriptInterface
+    fun saveConfirmedBase64File(base64Data: String?, mimeType: String?, fileName: String?) {
+        if (base64Data.isNullOrBlank()) return
+        val cleanFileName = sanitizeFileName(fileName)
+        val cleanMime = inferMimeType(cleanFileName, mimeType)
+        saveBase64FileInternal(base64Data, cleanMime, cleanFileName)
+    }
+
+    @JavascriptInterface
     fun saveBase64File(base64Data: String?, mimeType: String?, fileName: String?) {
         if (base64Data.isNullOrBlank()) return
-        val rawName = (fileName?.ifBlank { null } ?: "novel_${System.currentTimeMillis()}.txt")
-        val cleanFileName = rawName.replace("[/\\\\:*?\"<>|]".toRegex(), "_")
-        val cleanMime = mimeType?.ifBlank { null } ?: when {
-            cleanFileName.endsWith(".json", ignoreCase = true) -> "application/json"
-            cleanFileName.endsWith(".txt", ignoreCase = true) -> "text/plain"
-            cleanFileName.endsWith(".epub", ignoreCase = true) -> "application/epub+zip"
-            cleanFileName.endsWith(".nvp", ignoreCase = true) -> "application/octet-stream"
-            else -> "application/octet-stream"
+        val cleanFileName = sanitizeFileName(fileName)
+        val cleanMime = inferMimeType(cleanFileName, mimeType)
+
+        if (onDownloadConfirmationRequested == null) {
+            saveBase64FileInternal(base64Data, cleanMime, cleanFileName)
+            return
         }
 
-        mainHandler.post {
-            val callback = onDownloadConfirmationRequested
-            if (callback != null) {
-                callback.invoke(cleanFileName, cleanMime, base64Data)
-            } else {
-                saveBase64FileInternal(base64Data, cleanMime, cleanFileName)
+        // Decode off the main thread into a temp cache file so large files never sit in Compose UI state RAM
+        Thread {
+            try {
+                val pendingDir = getPendingDownloadsDir()
+                // Clean up stale staged files older than 15 minutes
+                val cutoff = System.currentTimeMillis() - 15 * 60 * 1000L
+                pendingDir.listFiles()?.forEach { oldFile ->
+                    if (oldFile.isFile && oldFile.lastModified() < cutoff) {
+                        oldFile.delete()
+                    }
+                }
+
+                val pureBase64 = if (base64Data.contains(",")) {
+                    base64Data.substringAfter(",")
+                } else {
+                    base64Data
+                }
+                val bytes = Base64.decode(pureBase64, Base64.DEFAULT)
+                val tempFile = File(pendingDir, "pending_${System.currentTimeMillis()}_$cleanFileName")
+                FileOutputStream(tempFile).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                }
+                val fileSize = tempFile.length()
+
+                mainHandler.post {
+                    val callback = onDownloadConfirmationRequested
+                    if (callback != null) {
+                        callback.invoke(cleanFileName, cleanMime, tempFile.absolutePath, fileSize)
+                    } else {
+                        commitPendingFile(tempFile.absolutePath, cleanMime, cleanFileName)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("NovelTtsBridge", "Error staging base64 download", e)
+                mainHandler.post {
+                    Toast.makeText(context, "ไม่สามารถเตรียมไฟล์ดาวน์โหลดได้: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                }
             }
-        }
+        }.start()
     }
 
     companion object {
@@ -555,6 +730,13 @@ class NovelTtsBridge(
         private const val INJECTION_PART_1 = """
             (function() {
                 try {
+                    if (window.__novel_tts_bridge_installed) {
+                        if (typeof window.__android_tts_sync_ready === 'function') {
+                            window.__android_tts_sync_ready();
+                        }
+                        return;
+                    }
+                    window.__novel_tts_bridge_installed = true;
                     console.log("[NovelAI Android Bridge] Initializing Full Web Speech & TTS Bridge v3");
 
                     // 0. Background Throttling & Visibility Polyfill (Crucial when screen is off)
@@ -586,27 +768,7 @@ class NovelTtsBridge(
                         console.warn("Visibility polyfill error", vErr);
                     }
 
-                    // Helper to simulate complete user click
-                    function simulateFullClick(el) {
-                        if (!el) return;
-                        try {
-                            const events = ['mouseover', 'mouseenter', 'mousedown', 'mouseup', 'click'];
-                            events.forEach(function(eventType) {
-                                const evt = new MouseEvent(eventType, {
-                                    view: window,
-                                    bubbles: true,
-                                    cancelable: true,
-                                    buttons: 1
-                                });
-                                el.dispatchEvent(evt);
-                            });
-                            if (typeof el.click === 'function') {
-                                el.click();
-                            }
-                        } catch(e) {
-                            try { el.click(); } catch(err){}
-                        }
-                    }
+                    // Helper to simulate a single clean click (overridden safely below if needed)
 
                     // 1. Prepare speech synthesis voices polyfill
                     let cachedVoices = [];
@@ -817,18 +979,18 @@ class NovelTtsBridge(
                                 }
                             } else if (event === 'onerror') {
                                 isProcessingQueue = false;
+                                if (activeKey) {
+                                    delete window.__android_tts_utterances[activeKey];
+                                }
+                                if (window.__android_active_utterance_id === activeKey) {
+                                    window.__android_active_utterance_id = null;
+                                }
+                                if (window.speechSynthesis && Object.keys(window.__android_tts_utterances).length === 0) {
+                                    window.speechSynthesis.speaking = false;
+                                    window.speechSynthesis.paused = false;
+                                }
                                 if (utt) {
-                                    delete window.__android_tts_utterances[utteranceId];
-                                    if (window.__android_active_utterance_id === utteranceId) {
-                                        window.__android_active_utterance_id = null;
-                                    }
-                                    if (window.speechSynthesis && Object.keys(window.__android_tts_utterances).length === 0) {
-                                        window.speechSynthesis.speaking = false;
-                                        window.speechSynthesis.paused = false;
-                                    }
-                                    if (typeof utt.onerror === 'function') {
-                                        utt.onerror({ type: 'error', error: 'native_tts_error', utterance: utt });
-                                    }
+                                    dispatchUtteranceEvent(utt, 'error');
                                 }
                             }
                         } catch(cbErr) {
@@ -1043,6 +1205,10 @@ class NovelTtsBridge(
                                     clearTimeout(webAudioDebounceTimer);
                                     webAudioDebounceTimer = null;
                                 }
+                                if (webAudioGraceTimer) {
+                                    clearTimeout(webAudioGraceTimer);
+                                    webAudioGraceTimer = null;
+                                }
                                 if (window.__cancel_stop_timer) {
                                     clearTimeout(window.__cancel_stop_timer);
                                     window.__cancel_stop_timer = null;
@@ -1091,6 +1257,16 @@ class NovelTtsBridge(
                                 if (window.__android_active_utterance_id) {
                                     window.__last_active_utterance_id = window.__android_active_utterance_id;
                                 }
+                                // Keep only last active utterance so stale entries do not accumulate
+                                if (window.__android_tts_utterances) {
+                                    const keepId = window.__last_active_utterance_id;
+                                    const keepUtt = keepId ? window.__android_tts_utterances[keepId] : null;
+                                    window.__android_tts_utterances = {};
+                                    if (keepId && keepUtt) {
+                                        window.__android_tts_utterances[keepId] = keepUtt;
+                                    }
+                                }
+                                window.__android_active_utterance_id = null;
                                 synth.speaking = false;
                                 synth.paused = false;
                                 synth.pending = false;
@@ -1236,16 +1412,28 @@ class NovelTtsBridge(
 
                     let webAudioDebounceTimer = null;
                     let webAudioPauseDebounceTimer = null;
+                    let webAudioGraceTimer = null;
+
+                    function clearWebAudioTimers() {
+                        if (webAudioPauseDebounceTimer) {
+                            clearTimeout(webAudioPauseDebounceTimer);
+                            webAudioPauseDebounceTimer = null;
+                        }
+                        if (webAudioGraceTimer) {
+                            clearTimeout(webAudioGraceTimer);
+                            webAudioGraceTimer = null;
+                        }
+                        if (webAudioDebounceTimer) {
+                            clearTimeout(webAudioDebounceTimer);
+                            webAudioDebounceTimer = null;
+                        }
+                    }
 
                     function notifyAudioPlaying(audio) {
                         try {
                             window.__active_html5_audio = audio;
                             window.__is_online_tts_active = true;
-                            if (webAudioPauseDebounceTimer) {
-                                clearTimeout(webAudioPauseDebounceTimer);
-                                webAudioPauseDebounceTimer = null;
-                            }
-                            if (webAudioDebounceTimer) clearTimeout(webAudioDebounceTimer);
+                            clearWebAudioTimers();
 
                             // Cancel any web speech synthesis queue if HTML5 audio is playing to prevent duplicate audio
                             if (window.speechSynthesis && window.speechSynthesis.speaking) {
@@ -1269,6 +1457,7 @@ class NovelTtsBridge(
                         try {
                             if (window.speechSynthesis && window.speechSynthesis.speaking && !window.__is_online_tts_active) return;
                             if (webAudioPauseDebounceTimer) clearTimeout(webAudioPauseDebounceTimer);
+                            if (webAudioGraceTimer) clearTimeout(webAudioGraceTimer);
                             webAudioPauseDebounceTimer = setTimeout(function() {
                                 try {
                                     if (window.__active_html5_audio && !window.__active_html5_audio.paused) return;
@@ -1278,7 +1467,8 @@ class NovelTtsBridge(
                                     });
                                     if (anyPlaying) return;
                                     // Give 5.5s grace period between chunked audio clips so notification icon doesn't flicker
-                                    setTimeout(function() {
+                                    webAudioGraceTimer = setTimeout(function() {
+                                        webAudioGraceTimer = null;
                                         let stillPlaying = false;
                                         document.querySelectorAll('audio').forEach(function(a) {
                                             if (!a.paused) stillPlaying = true;
@@ -1298,6 +1488,7 @@ class NovelTtsBridge(
                         try {
                             if (window.speechSynthesis && window.speechSynthesis.speaking && !window.__is_online_tts_active) return;
                             if (webAudioPauseDebounceTimer) clearTimeout(webAudioPauseDebounceTimer);
+                            if (webAudioGraceTimer) clearTimeout(webAudioGraceTimer);
                             webAudioPauseDebounceTimer = setTimeout(function() {
                                 try {
                                     if (window.__active_html5_audio && !window.__active_html5_audio.paused) return;
@@ -1307,7 +1498,8 @@ class NovelTtsBridge(
                                     });
                                     if (anyPlaying) return;
                                     // Grace period of 6s for online TTS to load next chunk/sentence
-                                    setTimeout(function() {
+                                    webAudioGraceTimer = setTimeout(function() {
+                                        webAudioGraceTimer = null;
                                         let stillPlaying = false;
                                         document.querySelectorAll('audio').forEach(function(a) {
                                             if (!a.paused) stillPlaying = true;
@@ -1381,21 +1573,18 @@ class NovelTtsBridge(
                         if (!el) return false;
                         try {
                             const target = (typeof el.closest === 'function') ? (el.closest('button, [role="button"], a, div[onclick]') || el) : el;
-                            target.focus();
-                            ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evtType => {
-                                const evt = new MouseEvent(evtType, {
+                            if (typeof target.focus === 'function') {
+                                try { target.focus(); } catch(e) {}
+                            }
+                            if (typeof target.click === 'function') {
+                                target.click();
+                            } else {
+                                target.dispatchEvent(new MouseEvent('click', {
                                     bubbles: true,
                                     cancelable: true,
                                     view: window,
                                     buttons: 1
-                                });
-                                target.dispatchEvent(evt);
-                            });
-                            if (typeof target.click === 'function') {
-                                target.click();
-                            }
-                            if (target !== el && typeof el.click === 'function') {
-                                el.click();
+                                }));
                             }
                             // If element is a link with href, navigate explicitly if default click didn't change location
                             if (target.tagName === 'A' && target.href && !target.href.startsWith('javascript:void') && !target.href.startsWith('#')) {
@@ -1438,19 +1627,21 @@ class NovelTtsBridge(
                                 }
                             });
 
-                            // 3. Resume SpeechSynthesis state & process queue (Device TTS)
-                            isProcessingQueue = false;
-                            if (window.speechSynthesis) {
-                                window.speechSynthesis.paused = false;
-                                window.speechSynthesis.speaking = true;
-                            }
-                            const resumeUttId = window.__android_active_utterance_id || window.__last_active_utterance_id;
-                            if (window.__android_speech_queue && window.__android_speech_queue.length > 0) {
-                                window.__android_process_next_queue();
-                            } else if (resumeUttId) {
-                                const utt = (window.__android_tts_utterances || {})[resumeUttId];
-                                if (utt) {
-                                    dispatchUtteranceEvent(utt, 'resume');
+                            // 3. Resume SpeechSynthesis state & process queue (Device TTS only)
+                            if (!window.__is_online_tts_active && !window.__active_html5_audio) {
+                                isProcessingQueue = false;
+                                if (window.speechSynthesis) {
+                                    window.speechSynthesis.paused = false;
+                                    window.speechSynthesis.speaking = true;
+                                }
+                                const resumeUttId = window.__android_active_utterance_id || window.__last_active_utterance_id;
+                                if (window.__android_speech_queue && window.__android_speech_queue.length > 0) {
+                                    window.__android_process_next_queue();
+                                } else if (resumeUttId) {
+                                    const utt = (window.__android_tts_utterances || {})[resumeUttId];
+                                    if (utt) {
+                                        dispatchUtteranceEvent(utt, 'resume');
+                                    }
                                 }
                             }
 
@@ -1464,10 +1655,7 @@ class NovelTtsBridge(
 
                     window.__android_tts_pause = function() {
                         try {
-                            if (webAudioPauseDebounceTimer) {
-                                clearTimeout(webAudioPauseDebounceTimer);
-                                webAudioPauseDebounceTimer = null;
-                            }
+                            clearWebAudioTimers();
 
                             // 1. Direct explicit API on window.reader or global handlePause
                             if (window.reader && typeof window.reader.pause === 'function') {
@@ -1597,11 +1785,12 @@ class NovelTtsBridge(
 
                             // 4. If speech utterance active, finish it to trigger onend and jump to next sentence naturally
                             if (window.__android_active_utterance_id) {
-                                const currUtt = (window.__android_tts_utterances || {})[window.__android_active_utterance_id];
-                                if (currUtt && typeof currUtt.onend === 'function') {
-                                    delete window.__android_tts_utterances[window.__android_active_utterance_id];
+                                const activeId = window.__android_active_utterance_id;
+                                const currUtt = (window.__android_tts_utterances || {})[activeId];
+                                if (currUtt) {
+                                    delete window.__android_tts_utterances[activeId];
                                     window.__android_active_utterance_id = null;
-                                    currUtt.onend({ type: 'end', utterance: currUtt });
+                                    dispatchUtteranceEvent(currUtt, 'end');
                                     return 'advanced_speech_utterance';
                                 }
                             }
@@ -1810,16 +1999,23 @@ class NovelTtsBridge(
 
         /**
          * Google Chrome-style Webpage Translation Injection Engine
-         * Embeds Google Translate Element cleanly, strips unwanted banners/styles,
-         * translates the entire DOM in-place to Thai/target language so reading and TTS work seamlessly.
+         * - Detects source language (<html lang> + Unicode script heuristic)
+         * - Keeps Google Translate Element alive so Original <-> Target toggling is instant
+         * - Reports 'translated' only after DOM actually switches to translated-ltr/rtl
+         * - Restores original text non-destructively (never wipes SPA/React event listeners via innerHTML)
          */
         const val TRANSLATE_INJECTION_SCRIPT = """
             (function() {
-                if (window.__chrome_translate_installed) return;
+                if (window.__chrome_translate_installed) {
+                    if (typeof window.__chrome_detect_lang === 'function') {
+                        window.__chrome_detect_lang();
+                    }
+                    return;
+                }
                 window.__chrome_translate_installed = true;
 
                 try {
-                    // 1. Clean up Google styles to hide iframe / banners
+                    // 1. Hide Google Translate legacy banners, tooltips, and highlights cleanly
                     var style = document.createElement('style');
                     style.id = 'chrome-translate-style';
                     style.innerHTML = `
@@ -1834,10 +2030,18 @@ class NovelTtsBridge(
                         #goog-gt-tt { display: none !important; }
                         #google_translate_element { display: none !important; }
                         .skiptranslate iframe { display: none !important; }
+                        font[style*="vertical-align"] { vertical-align: inherit !important; }
                     `;
                     (document.head || document.documentElement).appendChild(style);
 
-                    // 2. Prepare hidden container
+                    function reportStatus(status, value) {
+                        try {
+                            if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.onTranslationStatus === 'function') {
+                                window.AndroidTtsBridge.onTranslationStatus(status, value || '');
+                            }
+                        } catch(e) {}
+                    }
+
                     function ensureTranslateElement() {
                         if (!document.getElementById('google_translate_element')) {
                             var div = document.createElement('div');
@@ -1847,21 +2051,87 @@ class NovelTtsBridge(
                         }
                     }
 
-                    // Snapshot pristine original page state
-                    function captureOriginalSnapshot() {
-                        try {
-                            if (!window.__original_html_snapshot || window.__snapshot_url !== location.href) {
-                                if (document.body && document.body.innerHTML && document.body.innerHTML.length > 50 &&
-                                    !document.documentElement.classList.contains('translated-ltr') &&
-                                    !document.documentElement.classList.contains('translated-rtl')) {
-                                    window.__original_html_snapshot = document.body.innerHTML;
-                                    window.__snapshot_url = location.href;
-                                }
-                            }
-                        } catch(e){}
+                    function clearGoogTransCookies() {
+                        var host = location.hostname || '';
+                        var domains = [host, '.' + host, ''];
+                        var parts = host.split('.');
+                        while (parts.length > 1) {
+                            domains.push('.' + parts.join('.'));
+                            parts.shift();
+                        }
+                        var paths = ['/', location.pathname || '/', ''];
+                        domains.forEach(function(d) {
+                            paths.forEach(function(p) {
+                                document.cookie = 'googtrans=; expires=Thu, 01 Jan 1970 00:00:00 UTC;' +
+                                    (d ? ' domain=' + d + ';' : '') +
+                                    (p ? ' path=' + p + ';' : '');
+                            });
+                        });
                     }
 
-                    // 3. Init Google translate callback
+                    function setGoogTransCookies(sourceLang, targetLang) {
+                        var src = sourceLang || 'auto';
+                        var host = location.hostname || '';
+                        document.cookie = "googtrans=/" + src + "/" + targetLang + "; path=/;";
+                        if (host) {
+                            document.cookie = "googtrans=/" + src + "/" + targetLang + "; path=/; domain=" + host;
+                            document.cookie = "googtrans=/" + src + "/" + targetLang + "; path=/; domain=." + host;
+                        }
+                    }
+
+                    // 2. Source language detection (mirrors Chrome's page language chip)
+                    window.__chrome_detect_lang = function() {
+                        try {
+                            if (document.documentElement.classList.contains('translated-ltr') ||
+                                document.documentElement.classList.contains('translated-rtl')) {
+                                return;
+                            }
+                            var detected = '';
+                            var text = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 2200) : '';
+                            var thCount = (text.match(/[\u0E00-\u0E7F]/g) || []).length;
+                            var jpCount = (text.match(/[\u3040-\u30FF]/g) || []).length;
+                            var koCount = (text.match(/[\uAC00-\uD7AF]/g) || []).length;
+                            var cjkCount = (text.match(/[\u4E00-\u9FFF]/g) || []).length;
+                            var ruCount = (text.match(/[\u0400-\u04FF]/g) || []).length;
+                            var latinCount = (text.match(/[A-Za-z]/g) || []).length;
+
+                            if (thCount >= 25 && thCount > latinCount * 0.4) {
+                                detected = 'th';
+                            } else if (jpCount >= 12) {
+                                detected = 'ja';
+                            } else if (koCount >= 12) {
+                                detected = 'ko';
+                            } else if (cjkCount >= 18) {
+                                detected = 'zh-CN';
+                            } else if (ruCount >= 20) {
+                                detected = 'ru';
+                            } else {
+                                var htmlLang = (document.documentElement.getAttribute('lang') || '').toLowerCase();
+                                if (htmlLang) {
+                                    if (htmlLang.indexOf('zh-tw') === 0 || htmlLang.indexOf('zh-hant') === 0) detected = 'zh-TW';
+                                    else if (htmlLang.indexOf('zh') === 0) detected = 'zh-CN';
+                                    else if (htmlLang.indexOf('ja') === 0) detected = 'ja';
+                                    else if (htmlLang.indexOf('ko') === 0) detected = 'ko';
+                                    else if (htmlLang.indexOf('th') === 0) detected = 'th';
+                                    else if (htmlLang.indexOf('vi') === 0) detected = 'vi';
+                                    else if (htmlLang.indexOf('fr') === 0) detected = 'fr';
+                                    else if (htmlLang.indexOf('de') === 0) detected = 'de';
+                                    else if (htmlLang.indexOf('es') === 0) detected = 'es';
+                                    else if (htmlLang.indexOf('ru') === 0) detected = 'ru';
+                                    else if (htmlLang.indexOf('en') === 0) detected = 'en';
+                                }
+                                if (!detected && latinCount >= 30) {
+                                    detected = 'en';
+                                }
+                            }
+                            if (detected) {
+                                window.__chrome_source_lang = detected;
+                                reportStatus('detected', detected);
+                            }
+                        } catch(e) {}
+                    };
+
+                    // 3. Init Google Translate widget once per page
                     window.googleTranslateElementInit = function() {
                         try {
                             new google.translate.TranslateElement({
@@ -1874,7 +2144,6 @@ class NovelTtsBridge(
                         }
                     };
 
-                    // 4. Load Google Translate SDK immediately in background
                     function loadGoogleTranslateScript() {
                         ensureTranslateElement();
                         if (!document.getElementById('google-translate-script')) {
@@ -1887,51 +2156,84 @@ class NovelTtsBridge(
                     }
 
                     window.__chrome_translate_interval = null;
+                    window.__chrome_translate_wait_timer = null;
+                    window.__chrome_restore_timer = null;
 
-                    // 5. Trigger Translation
-                    window.__chrome_translate_to = function(targetLang) {
+                    function clearTranslateTimers() {
+                        if (window.__chrome_translate_interval) {
+                            clearInterval(window.__chrome_translate_interval);
+                            window.__chrome_translate_interval = null;
+                        }
+                        if (window.__chrome_translate_wait_timer) {
+                            clearInterval(window.__chrome_translate_wait_timer);
+                            window.__chrome_translate_wait_timer = null;
+                        }
+                        if (window.__chrome_restore_timer) {
+                            clearTimeout(window.__chrome_restore_timer);
+                            window.__chrome_restore_timer = null;
+                        }
+                    }
+
+                    function triggerCombo(select, langValue) {
+                        if (!select) return;
+                        select.value = langValue;
+                        select.dispatchEvent(new Event('change', { bubbles: true }));
+                        select.dispatchEvent(new Event('input', { bubbles: true }));
+                        if (typeof select.onchange === 'function') {
+                            try { select.onchange(); } catch(e) {}
+                        }
+                    }
+
+                    function waitForTranslatedClass(targetLang) {
+                        var ticks = 0;
+                        if (window.__chrome_translate_wait_timer) {
+                            clearInterval(window.__chrome_translate_wait_timer);
+                        }
+                        window.__chrome_translate_wait_timer = setInterval(function() {
+                            ticks++;
+                            var isDone = document.documentElement.classList.contains('translated-ltr') ||
+                                         document.documentElement.classList.contains('translated-rtl');
+                            if (isDone || ticks >= 25) { // Up to ~3.75s max wait after triggering combo
+                                clearInterval(window.__chrome_translate_wait_timer);
+                                window.__chrome_translate_wait_timer = null;
+                                reportStatus('translated', targetLang);
+                            }
+                        }, 150);
+                    }
+
+                    // 4. Trigger Translation
+                    window.__chrome_translate_to = function(targetLang, force, sourceLang) {
                         try {
                             targetLang = targetLang || 'th';
-                            captureOriginalSnapshot();
+                            sourceLang = sourceLang || 'auto';
+                            clearTranslateTimers();
                             ensureTranslateElement();
                             loadGoogleTranslateScript();
+                            reportStatus('translating', targetLang);
+                            setGoogTransCookies(sourceLang, targetLang);
 
-                            if (window.__chrome_translate_interval) {
-                                clearInterval(window.__chrome_translate_interval);
-                                window.__chrome_translate_interval = null;
-                            }
-
-                            if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                window.AndroidTtsBridge.onTranslationStatus('translating', targetLang);
-                            }
-
-                            // Set googtrans cookie immediately
-                            var host = location.hostname;
-                            document.cookie = "googtrans=/auto/" + targetLang + "; path=/;";
-                            document.cookie = "googtrans=/auto/" + targetLang + "; path=/; domain=" + host;
-                            document.cookie = "googtrans=/auto/" + targetLang + "; path=/; domain=." + host;
-
-                            function triggerSelect(select) {
-                                if (select) {
-                                    select.value = targetLang;
-                                    select.dispatchEvent(new Event('change', { bubbles: true }));
-                                    select.dispatchEvent(new Event('input', { bubbles: true }));
-                                    if (typeof select.onchange === 'function') {
-                                        select.onchange();
-                                    }
+                            function applyToSelect(select) {
+                                if (force || (sourceLang !== 'auto' && select.value === targetLang)) {
+                                    // Reset to original briefly so Google re-evaluates with new source/dynamic text
+                                    triggerCombo(select, '');
+                                    setTimeout(function() {
+                                        setGoogTransCookies(sourceLang, targetLang);
+                                        triggerCombo(select, targetLang);
+                                        waitForTranslatedClass(targetLang);
+                                    }, 160);
+                                } else {
+                                    triggerCombo(select, targetLang);
+                                    waitForTranslatedClass(targetLang);
                                 }
                             }
 
                             var select = document.querySelector('.goog-te-combo');
                             if (select) {
-                                triggerSelect(select);
-                                if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                    window.AndroidTtsBridge.onTranslationStatus('translated', targetLang);
-                                }
+                                applyToSelect(select);
                                 return;
                             }
 
-                            // Keep checking up to 70 attempts (10.5 seconds) for the dropdown to render
+                            // Poll up to 10.5 seconds for Google Translate widget to finish initializing
                             var attempts = 0;
                             window.__chrome_translate_interval = setInterval(function() {
                                 attempts++;
@@ -1939,114 +2241,81 @@ class NovelTtsBridge(
                                 if (sel) {
                                     clearInterval(window.__chrome_translate_interval);
                                     window.__chrome_translate_interval = null;
-                                    triggerSelect(sel);
-                                    if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                        window.AndroidTtsBridge.onTranslationStatus('translated', targetLang);
-                                    }
+                                    applyToSelect(sel);
                                 } else if (attempts >= 70) {
                                     clearInterval(window.__chrome_translate_interval);
                                     window.__chrome_translate_interval = null;
-                                    if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                        window.AndroidTtsBridge.onTranslationStatus('translated', targetLang);
-                                    }
+                                    reportStatus('error', 'timeout');
                                 }
                             }, 150);
                         } catch(e) {
                             console.error("Translate error", e);
-                            if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                window.AndroidTtsBridge.onTranslationStatus('error', e.message);
-                            }
+                            reportStatus('error', e.message);
                         }
                     };
 
-                    // 6. Restore Original (Zero-reload instantaneous DOM rollback & disable Google Translate engine)
+                    // 5. Non-destructive Restore Original (preserves SPA/React event listeners & audio!)
                     window.__chrome_translate_restore = function() {
                         try {
-                            if (window.__chrome_translate_interval) {
-                                clearInterval(window.__chrome_translate_interval);
-                                window.__chrome_translate_interval = null;
-                            }
+                            clearTranslateTimers();
+                            clearGoogTransCookies();
 
-                            // 1. Delete all googtrans cookies across all domains and paths
-                            var host = location.hostname;
-                            var domains = [host, '.' + host, ''];
-                            var parts = host.split('.');
-                            while (parts.length > 1) {
-                                domains.push('.' + parts.join('.'));
-                                parts.shift();
-                            }
-                            var paths = ['/', location.pathname, ''];
-                            domains.forEach(function(d) {
-                                paths.forEach(function(p) {
-                                    document.cookie = 'googtrans=; expires=Thu, 01 Jan 1970 00:00:00 UTC;' + (d ? ' domain=' + d + ';' : '') + (p ? ' path=' + p + ';' : '');
-                                });
-                            });
+                            var restoredViaWidget = false;
 
-                            // 2. Clear Google Translate Script & Observers to prevent re-translation loop
+                            // Try Google Translate's own internal "Show original" button inside its hidden iframe
                             try {
-                                var script = document.getElementById('google-translate-script');
-                                if (script && script.parentNode) { script.parentNode.removeChild(script); }
-                                var elem = document.getElementById('google_translate_element');
-                                if (elem && elem.parentNode) { elem.parentNode.removeChild(elem); }
-                                var gtTt = document.getElementById('goog-gt-tt');
-                                if (gtTt && gtTt.parentNode) { gtTt.parentNode.removeChild(gtTt); }
-                                var iframes = document.querySelectorAll('.goog-te-banner-frame, .skiptranslate');
-                                iframes.forEach(function(f) { if (f && f.parentNode) f.parentNode.removeChild(f); });
-                                if (window.google && window.google.translate) {
-                                    delete window.google.translate;
+                                var iframes = document.querySelectorAll('iframe.goog-te-banner-frame, .skiptranslate iframe');
+                                for (var i = 0; i < iframes.length; i++) {
+                                    var frame = iframes[i];
+                                    var doc = frame.contentDocument || (frame.contentWindow ? frame.contentWindow.document : null);
+                                    if (!doc) continue;
+                                    var restoreBtn = doc.querySelector('[id$=".restore"], button[id*="restore"], a[id*="restore"]');
+                                    if (restoreBtn) {
+                                        restoreBtn.click();
+                                        restoredViaWidget = true;
+                                        break;
+                                    }
                                 }
                             } catch(e) {}
 
-                            // 3. In-place instantaneous DOM restoration from pristine snapshot
-                            if (window.__original_html_snapshot && window.__snapshot_url === location.href) {
-                                var currentY = window.scrollY || window.pageYOffset || (document.documentElement ? document.documentElement.scrollTop : 0) || 0;
-
-                                document.body.innerHTML = window.__original_html_snapshot;
-
-                                document.documentElement.classList.remove('translated-ltr', 'translated-rtl');
-                                document.body.classList.remove('translated-ltr', 'translated-rtl');
-                                document.body.style.top = '0px';
-                                document.body.style.position = '';
-
-                                window.scrollTo(0, currentY);
-                                setTimeout(function() {
-                                    window.scrollTo(0, currentY);
-                                }, 30);
-
-                                if (window.__android_tts_sync_ready) {
-                                    window.__android_tts_sync_ready();
-                                }
-
-                                if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                    window.AndroidTtsBridge.onTranslationStatus('original', '');
-                                }
-                                return true;
-                            }
-
-                            // 4. Fallback if snapshot wasn't available: reset combo and classes
+                            // Also reset .goog-te-combo cleanly so future translations work immediately
                             var select = document.querySelector('.goog-te-combo');
                             if (select) {
                                 var origOption = select.querySelector('option[value=""]') || select.options[0];
                                 if (origOption) {
-                                    select.value = origOption.value;
-                                    select.dispatchEvent(new Event('change', { bubbles: true }));
+                                    triggerCombo(select, origOption.value);
+                                    restoredViaWidget = true;
                                 }
                             }
-                            document.documentElement.classList.remove('translated-ltr', 'translated-rtl');
-                            document.body.classList.remove('translated-ltr', 'translated-rtl');
 
-                            if (window.AndroidTtsBridge && window.AndroidTtsBridge.onTranslationStatus) {
-                                window.AndroidTtsBridge.onTranslationStatus('original', '');
-                            }
-                            return false;
+                            // Verify shortly after: if page is still stuck in translated-ltr/rtl, reload cleanly with saved scroll
+                            window.__chrome_restore_timer = setTimeout(function() {
+                                var stillTranslated = document.documentElement.classList.contains('translated-ltr') ||
+                                                      document.documentElement.classList.contains('translated-rtl');
+                                if (stillTranslated) {
+                                    try {
+                                        var y = window.scrollY || window.pageYOffset || 0;
+                                        if (y > 0) sessionStorage.setItem('__novel_saved_scroll', String(y));
+                                    } catch(e) {}
+                                    clearGoogTransCookies();
+                                    location.reload();
+                                } else {
+                                    document.body.style.top = '0px';
+                                    document.body.style.position = '';
+                                    reportStatus('original', '');
+                                }
+                            }, restoredViaWidget ? 450 : 120);
+
+                            return restoredViaWidget;
                         } catch(e) {
                             console.error("Restore error", e);
+                            reportStatus('original', '');
                             return false;
                         }
                     };
 
-                    // Pre-capture original snapshot and preload Google Translate script in background
-                    captureOriginalSnapshot();
+                    // Detect page language & preload Google Translate silently in background
+                    window.__chrome_detect_lang();
                     loadGoogleTranslateScript();
                 } catch(err) {
                     console.error("Translate engine setup error", err);

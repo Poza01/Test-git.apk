@@ -133,6 +133,14 @@ fun DownloadsSheet(
         DownloadHelper.refreshDownloads(context)
     }
 
+    LaunchedEffect(downloads) {
+        val validPaths = downloads.map { it.file.absolutePath }.toSet()
+        selectedItemPaths.removeAll { it !in validPaths }
+        if (downloads.isEmpty()) {
+            isSelectionMode = false
+        }
+    }
+
     // Filter & Sort list
     val filteredList = remember(downloads, searchQuery, selectedCategory, currentSort) {
         downloads.filter { item ->
@@ -622,7 +630,12 @@ fun DownloadsSheet(
                             Toast.makeText(context, "ชื่อไฟล์ต้องไม่ว่างเปล่า", Toast.LENGTH_SHORT).show()
                             return@Button
                         }
-                        val finalName = if (originalExt.isNotBlank()) "$trimmed.$originalExt" else trimmed
+                        if (trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..")) {
+                            Toast.makeText(context, "ชื่อไฟล์มีอักขระที่ไม่อนุญาต (/, \\, ..)", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                        val sanitizedBase = DownloadHelper.sanitizeFileName(trimmed)
+                        val finalName = if (originalExt.isNotBlank()) "$sanitizedBase.$originalExt" else sanitizedBase
                         coroutineScope.launch {
                             val success = DownloadHelper.renameFile(context, target, finalName)
                             if (success) {
@@ -698,8 +711,9 @@ fun DownloadsSheet(
 
     // Batch Delete Confirmation Dialog
     if (showBatchDeleteConfirm) {
-        val itemsToDelete = remember(selectedItemPaths, downloads) {
-            downloads.filter { selectedItemPaths.contains(it.file.absolutePath) }
+        val selectedSnapshot = selectedItemPaths.toList()
+        val itemsToDelete = remember(selectedSnapshot, downloads) {
+            downloads.filter { selectedSnapshot.contains(it.file.absolutePath) }
         }
         AlertDialog(
             onDismissRequest = { showBatchDeleteConfirm = false },

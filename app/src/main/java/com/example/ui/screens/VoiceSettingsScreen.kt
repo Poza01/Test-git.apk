@@ -73,6 +73,15 @@ fun VoiceSettingsScreen(
     var testSentence by remember {
         mutableStateOf("หลินเฟิงก้าวออกจากตำหนักโบราณ พลังปราณฟ้าดินพลันหมุนวนรอบกายอย่างรุนแรง")
     }
+    val updateScope = androidx.compose.runtime.rememberCoroutineScope()
+    var currentRepo by remember {
+        mutableStateOf(com.example.update.AppUpdateManager.getSavedRepo(context))
+    }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf(0f) }
+    var updateInfo by remember { mutableStateOf<com.example.update.UpdateInfo?>(null) }
+    var updateStatusMessage by remember { mutableStateOf<String?>(null) }
 
     // Catch hardware back button or gesture to return to web reader
     BackHandler(onBack = onNavigateBack)
@@ -354,16 +363,6 @@ fun VoiceSettingsScreen(
 
         // App Update Card
         item {
-            val scope = androidx.compose.runtime.rememberCoroutineScope()
-            var currentRepo by remember {
-                mutableStateOf(com.example.update.AppUpdateManager.getSavedRepo(context))
-            }
-            var isChecking by remember { mutableStateOf(false) }
-            var isDownloading by remember { mutableStateOf(false) }
-            var downloadProgress by remember { mutableStateOf(0f) }
-            var updateInfo by remember { mutableStateOf<com.example.update.UpdateInfo?>(null) }
-            var statusMessage by remember { mutableStateOf<String?>(null) }
-
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -404,7 +403,7 @@ fun VoiceSettingsScreen(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    if (isDownloading) {
+                    if (isDownloadingUpdate) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = "กำลังดาวน์โหลดไฟล์อัปเดต ${(downloadProgress * 100).toInt()}%...",
@@ -445,15 +444,15 @@ fun VoiceSettingsScreen(
                                 Spacer(modifier = Modifier.height(10.dp))
                                 androidx.compose.material3.Button(
                                     onClick = {
-                                        scope.launch {
-                                            isDownloading = true
+                                        updateScope.launch {
+                                            isDownloadingUpdate = true
                                             val url = updateInfo?.downloadUrl ?: ""
                                             val success = com.example.update.AppUpdateManager.downloadAndInstallApk(
                                                 context, url
                                             ) { p -> downloadProgress = p }
-                                            isDownloading = false
+                                            isDownloadingUpdate = false
                                             if (!success) {
-                                                Toast.makeText(context, "ดาวน์โหลดล้มเหลว กรุณาลองใหม่", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, "ไม่สามารถดาวน์โหลดหรือติดตั้งอัปเดตได้", Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     },
@@ -465,31 +464,26 @@ fun VoiceSettingsScreen(
                             }
                         }
                     } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             androidx.compose.material3.Button(
                                 onClick = {
                                     val repoToCheck = currentRepo.ifBlank { BuildConfig.GITHUB_REPOSITORY }
-                                    scope.launch {
-                                        isChecking = true
-                                        statusMessage = null
+                                    updateScope.launch {
+                                        isCheckingUpdate = true
+                                        updateStatusMessage = null
                                         val info = com.example.update.AppUpdateManager.checkUpdate(context, repoToCheck)
-                                        isChecking = false
+                                        isCheckingUpdate = false
                                         updateInfo = info
-                                        if (info.hasUpdate) {
-                                            // Handled in UI
-                                        } else {
-                                            statusMessage = "แอปของคุณเป็นเวอร์ชันล่าสุดแล้ว (v${BuildConfig.VERSION_NAME})"
+                                        if (!info.hasUpdate) {
+                                            updateStatusMessage = info.errorMessage
+                                                ?: "แอปของคุณเป็นเวอร์ชันล่าสุดแล้ว (v${BuildConfig.VERSION_NAME})"
                                         }
                                     }
                                 },
-                                enabled = !isChecking,
+                                enabled = !isCheckingUpdate,
                                 colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = AmberPrimary)
                             ) {
-                                if (isChecking) {
+                                if (isCheckingUpdate) {
                                     androidx.compose.material3.CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
                                         strokeWidth = 2.dp,
@@ -502,12 +496,12 @@ fun VoiceSettingsScreen(
                                 }
                             }
 
-                            if (statusMessage != null) {
+                            if (updateStatusMessage != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = statusMessage ?: "",
+                                    text = updateStatusMessage ?: "",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF9CA3AF),
-                                    modifier = Modifier.padding(start = 8.dp)
+                                    color = if (updateInfo?.errorMessage != null) AmberPrimary else Color(0xFF9CA3AF)
                                 )
                             }
                         }

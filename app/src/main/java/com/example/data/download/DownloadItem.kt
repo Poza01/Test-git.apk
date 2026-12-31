@@ -9,6 +9,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class FileCategory(val label: String) {
     ALL("ทั้งหมด"),
@@ -21,7 +22,7 @@ enum class FileCategory(val label: String) {
 }
 
 data class DownloadItem(
-    val id: Long = System.currentTimeMillis(),
+    val id: Long = nextId(),
     val fileName: String,
     val file: File,
     val fileSize: Long = file.length(),
@@ -35,16 +36,13 @@ data class DownloadItem(
             return when {
                 bytes < 1024 -> "$bytes B"
                 bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-                bytes < 1024 * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+                bytes < 1024 * 1024 * 1024 -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
                 else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
             }
         }
 
     val formattedDate: String
-        get() {
-            val sdf = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("th", "TH"))
-            return sdf.format(Date(lastModified))
-        }
+        get() = dateFormatter.get()?.format(Date(lastModified)) ?: ""
 
     val isNovelOrText: Boolean
         get() {
@@ -53,6 +51,15 @@ data class DownloadItem(
         }
 
     companion object {
+        private val idGenerator = AtomicLong(1L)
+        private val dateFormatter = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat {
+                return SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("th", "TH"))
+            }
+        }
+
+        private fun nextId(): Long = idGenerator.getAndIncrement()
+
         fun getMimeType(file: File): String {
             val extension = file.extension.lowercase()
             return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: when (extension) {

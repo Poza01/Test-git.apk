@@ -23,14 +23,6 @@ class NovelPreferences(context: Context) {
         get() = prefs.getString("key_selected_voice", null)
         set(value) = prefs.edit().putString("key_selected_voice", value).apply()
 
-    var lastSavedText: String
-        get() = prefs.getString("key_last_saved_text", "") ?: ""
-        set(value) = prefs.edit().putString("key_last_saved_text", value).apply()
-
-    var isHyperOsGuideDismissed: Boolean
-        get() = prefs.getBoolean("key_hyperos_dismissed", false)
-        set(value) = prefs.edit().putBoolean("key_hyperos_dismissed", value).apply()
-
     var isAutoTranslate: Boolean
         get() = prefs.getBoolean("key_auto_translate", false)
         set(value) = prefs.edit().putBoolean("key_auto_translate", value).apply()
@@ -43,7 +35,19 @@ class NovelPreferences(context: Context) {
         get() = prefs.getBoolean("key_show_translate_bar", true)
         set(value) = prefs.edit().putBoolean("key_show_translate_bar", value).apply()
 
-    var isPlayerBarDismissed: Boolean
-        get() = prefs.getBoolean("key_player_bar_dismissed", false)
-        set(value) = prefs.edit().putBoolean("key_player_bar_dismissed", value).apply()
+    var offerToTranslate: Boolean
+        get() = prefs.getBoolean("key_offer_to_translate", true)
+        set(value) = prefs.edit().putBoolean("key_offer_to_translate", value).apply()
+
+    var alwaysTranslateLangs: Set<String>
+        get() = prefs.getStringSet("key_always_translate_langs", emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet("key_always_translate_langs", value.toSet()).apply()
+
+    var neverTranslateLangs: Set<String>
+        get() = prefs.getStringSet("key_never_translate_langs", emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet("key_never_translate_langs", value.toSet()).apply()
+
+    var neverTranslateSites: Set<String>
+        get() = prefs.getStringSet("key_never_translate_sites", emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet("key_never_translate_sites", value.toSet()).apply()
 }

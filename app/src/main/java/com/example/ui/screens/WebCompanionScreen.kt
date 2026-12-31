@@ -2,11 +2,18 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
@@ -54,12 +61,14 @@ import androidx.compose.material.icons.filled.ElectricBolt
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,6 +89,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import org.json.JSONObject
 import java.util.Locale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -108,8 +118,12 @@ import com.example.bridge.NovelTtsBridge
 import com.example.data.NovelPreferences
 import com.example.data.download.DownloadHelper
 import com.example.service.TtsForegroundService
+import com.example.ui.components.ChromeContextMenuDialog
 import com.example.ui.components.ChromeTranslateBar
+import com.example.ui.components.ChromeTranslateSettingsDialog
 import com.example.ui.components.DownloadsSheet
+import com.example.ui.components.WebContextMenuData
+import com.example.ui.components.shortLanguageName
 import com.example.ui.theme.AmberPrimary
 import com.example.ui.theme.AmberSecondary
 import com.example.ui.theme.DarkBorder
@@ -141,11 +155,23 @@ fun WebCompanionScreen(
     var isTranslated by remember { mutableStateOf(false) }
     var isTranslating by remember { mutableStateOf(false) }
     var targetLang by remember { mutableStateOf(prefs.targetLanguage) }
+    var detectedSourceLang by remember { mutableStateOf("") }
+    var manualSourceLang by remember { mutableStateOf("auto") }
     var isAutoTranslate by remember { mutableStateOf(prefs.isAutoTranslate) }
+    var offerToTranslate by remember { mutableStateOf(prefs.offerToTranslate) }
+    var alwaysTranslateLangs by remember { mutableStateOf(prefs.alwaysTranslateLangs) }
+    var neverTranslateLangs by remember { mutableStateOf(prefs.neverTranslateLangs) }
+    var neverTranslateSites by remember { mutableStateOf(prefs.neverTranslateSites) }
 
     var showChromeMenu by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
+    var showTranslateSettingsDialog by remember { mutableStateOf(false) }
     var pendingDownload by remember { mutableStateOf<ChromePendingDownload?>(null) }
+    var contextMenuData by remember { mutableStateOf<WebContextMenuData?>(null) }
+
+    val currentHost = remember(currentUrl) {
+        extractCleanHost(currentUrl)
+    }
 
     LaunchedEffect(Unit) {
         DownloadHelper.init(context)
@@ -198,10 +224,10 @@ fun WebCompanionScreen(
         )
     }
 
-    // Safety timeout: Reset translating spinner after 6 seconds if not received callback
+    // Safety timeout: Reset translating spinner after 15 seconds if no callback received
     LaunchedEffect(isTranslating) {
         if (isTranslating) {
-            delay(6000)
+            delay(15000)
             if (isTranslating) {
                 isTranslating = false
             }
@@ -218,8 +244,11 @@ fun WebCompanionScreen(
             })();
         """.trimIndent(), null)
 
-        bridge.onDownloadConfirmationRequested = { cleanFileName, cleanMime, base64Data ->
-            val approxSize = (base64Data.length * 3L / 4L)
+        bridge.onDownloadConfirmationRequested = { cleanFileName, cleanMime, tempFilePath, fileSizeBytes ->
+            // Discard any previous staged temp file if a new download dialog replaces it
+            pendingDownload?.tempFilePath?.let { oldPath ->
+                if (oldPath != tempFilePath) bridge.discardPendingFile(oldPath)
+            }
             val isDuplicate = DownloadHelper.doesFileExist(context, cleanFileName)
             pendingDownload = ChromePendingDownload(
                 url = "",
@@ -227,15 +256,31 @@ fun WebCompanionScreen(
                 contentDisposition = null,
                 mimetype = cleanMime,
                 fileName = cleanFileName,
-                contentLength = approxSize,
+                contentLength = fileSizeBytes,
                 isDuplicate = isDuplicate,
                 isBlob = false,
-                base64Payload = base64Data
+                tempFilePath = tempFilePath
             )
         }
 
-        bridge.onTranslationStatusChange = { status, _ ->
+        bridge.onTranslationStatusChange = { status, value ->
             when (status) {
+                "detected" -> {
+                    if (value.isNotBlank()) {
+                        detectedSourceLang = value
+                        val host = extractCleanHost(currentUrl)
+                        val isSiteBlocked = host.isNotBlank() && host in neverTranslateSites
+                        val isLangBlocked = value in neverTranslateLangs
+                        val shouldAlwaysTranslate = (value in alwaysTranslateLangs || isAutoTranslate) &&
+                            !value.equals(targetLang, ignoreCase = true)
+                        if (offerToTranslate && !isSiteBlocked && !isLangBlocked && shouldAlwaysTranslate &&
+                            !isTranslated && !isTranslating
+                        ) {
+                            isTranslating = true
+                            bridge.translatePage(targetLang, sourceLang = manualSourceLang)
+                        }
+                    }
+                }
                 "translating" -> {
                     isTranslating = true
                 }
@@ -249,8 +294,19 @@ fun WebCompanionScreen(
                 }
                 "error" -> {
                     isTranslating = false
+                    Toast.makeText(context, "แปลภาษาไม่สำเร็จ กรุณาลองใหม่อีกครั้ง", Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            bridge.onDownloadConfirmationRequested = null
+            bridge.onTranslationStatusChange = null
+            bridge.discardPendingFile(pendingDownload?.tempFilePath)
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
         }
     }
 
@@ -323,10 +379,11 @@ fun WebCompanionScreen(
                         color = Color.White
                     ),
                     leadingIcon = {
+                        val isHttps = currentUrl.startsWith("https://", ignoreCase = true)
                         Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = "HTTPS",
-                            tint = Color(0xFF10B981),
+                            imageVector = if (isHttps) Icons.Default.Lock else Icons.Default.LockOpen,
+                            contentDescription = if (isHttps) "HTTPS" else "HTTP ไม่ปลอดภัย",
+                            tint = if (isHttps) Color(0xFF10B981) else AmberPrimary,
                             modifier = Modifier.size(14.dp)
                         )
                     },
@@ -365,7 +422,10 @@ fun WebCompanionScreen(
                     keyboardActions = KeyboardActions(
                         onGo = {
                             var target = inputUrl.trim()
-                            if (!target.startsWith("http://") && !target.startsWith("https://")) {
+                            if (target.isBlank()) return@KeyboardActions
+                            if (!target.startsWith("http://", ignoreCase = true) &&
+                                !target.startsWith("https://", ignoreCase = true)
+                            ) {
                                 target = "https://$target"
                             }
                             inputUrl = target
@@ -393,7 +453,7 @@ fun WebCompanionScreen(
                         Icon(
                             imageVector = Icons.Default.MoreVert,
                             contentDescription = "เมนูเพิ่มเติมแบบ Chrome",
-                            tint = if (isTranslated) Color(0xFF38BDF8) else Color.White,
+                            tint = if (isTranslated) Color(0xFF8AB4F8) else Color.White,
                             modifier = Modifier.size(22.dp)
                         )
                     }
@@ -505,6 +565,7 @@ fun WebCompanionScreen(
                         HorizontalDivider(color = Color(0xFF3C4043), thickness = 1.dp)
 
                         // 2. แปลภาษา (Google Translate) - Chrome "Translate..."
+                        val targetLabel = shortLanguageName(targetLang)
                         DropdownMenuItem(
                             text = {
                                 Column {
@@ -512,10 +573,10 @@ fun WebCompanionScreen(
                                         text = if (isTranslating) "กำลังแปลภาษา..." else if (isTranslated) "แสดงต้นฉบับ (คืนค่า)" else "แปลภาษา (Google Translate)",
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (isTranslated) Color(0xFF38BDF8) else Color.White
+                                        color = if (isTranslated) Color(0xFF8AB4F8) else Color.White
                                     )
                                     Text(
-                                        text = if (isTranslated) "หน้าเว็บแปลเป็นไทยแล้ว (คลิกเพื่อดูต้นฉบับ)" else "แปลเนื้อหาหน้าเว็บเป็นภาษาไทย",
+                                        text = if (isTranslated) "หน้าเว็บแปลเป็น${targetLabel}แล้ว (แตะเพื่อดูต้นฉบับ)" else "แปลเนื้อหาหน้าเว็บเป็นภาษา${targetLabel}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color(0xFF9CA3AF),
                                         fontSize = 11.sp
@@ -526,7 +587,7 @@ fun WebCompanionScreen(
                                 Icon(
                                     imageVector = Icons.Default.Translate,
                                     contentDescription = "แปลภาษา",
-                                    tint = if (isTranslated) Color(0xFF38BDF8) else AmberPrimary,
+                                    tint = if (isTranslated) Color(0xFF8AB4F8) else Color(0xFF9AA0A6),
                                     modifier = Modifier.size(20.dp)
                                 )
                             },
@@ -534,19 +595,19 @@ fun WebCompanionScreen(
                                 if (isTranslating) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
-                                        color = AmberPrimary,
+                                        color = Color(0xFF8AB4F8),
                                         strokeWidth = 2.dp
                                     )
                                 } else if (isTranslated) {
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
-                                            .background(Color(0xFF065F46))
+                                            .background(Color(0xFF8AB4F8).copy(alpha = 0.16f))
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = "ไทย ✓",
-                                            color = Color(0xFF34D399),
+                                            text = "$targetLabel ✓",
+                                            color = Color(0xFF8AB4F8),
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -621,17 +682,17 @@ fun WebCompanionScreen(
                             }
                         )
 
-                        // 4. แปลหน้านี้อัตโนมัติ (Always Translate)
+                        // 4. การตั้งค่าการแปลภาษา (Chrome Translation Settings)
                         DropdownMenuItem(
                             text = {
                                 Column {
                                     Text(
-                                        text = "แปลหน้านี้อัตโนมัติ",
+                                        text = "การตั้งค่าการแปลภาษา",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = Color.White
                                     )
                                     Text(
-                                        text = "แปลเป็นไทยทันทีเมื่อเปิดบทใหม่",
+                                        text = "ภาษาเป้าหมาย, แปลอัตโนมัติ และเว็บยกเว้น",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color(0xFF9CA3AF),
                                         fontSize = 11.sp
@@ -640,42 +701,17 @@ fun WebCompanionScreen(
                             },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Default.AutoFixHigh,
-                                    contentDescription = "แปลอัตโนมัติ",
-                                    tint = Color(0xFFA78BFA),
+                                    imageVector = Icons.Default.Settings,
+                                    contentDescription = "การตั้งค่าการแปลภาษา",
+                                    tint = Color(0xFF8AB4F8),
                                     modifier = Modifier.size(20.dp)
                                 )
                             },
-                            trailingIcon = {
-                                Switch(
-                                    checked = isAutoTranslate,
-                                    onCheckedChange = { checked ->
-                                        isAutoTranslate = checked
-                                        prefs.isAutoTranslate = checked
-                                        if (checked && !isTranslated && !isTranslating) {
-                                            isTranslating = true
-                                            bridge.translatePage(targetLang)
-                                        }
-                                        showChromeMenu = false
-                                    },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Color.White,
-                                        checkedTrackColor = AmberPrimary,
-                                        uncheckedThumbColor = Color(0xFF9CA3AF),
-                                        uncheckedTrackColor = Color(0xFF3C4043)
-                                    ),
-                                    modifier = Modifier.size(width = 36.dp, height = 24.dp)
-                                )
-                            },
                             onClick = {
-                                isAutoTranslate = !isAutoTranslate
-                                prefs.isAutoTranslate = isAutoTranslate
-                                if (isAutoTranslate && !isTranslated && !isTranslating) {
-                                    isTranslating = true
-                                    bridge.translatePage(targetLang)
-                                }
                                 showChromeMenu = false
-                            }
+                                showTranslateSettingsDialog = true
+                            },
+                            modifier = Modifier.testTag("chrome_menu_translate_settings")
                         )
 
                         HorizontalDivider(color = Color(0xFF3C4043), thickness = 1.dp)
@@ -845,44 +881,6 @@ fun WebCompanionScreen(
             }
         }
 
-        // Chrome-style Translation Bar
-        ChromeTranslateBar(
-            isVisible = isTranslateBarVisible,
-            isTranslated = isTranslated,
-            isTranslating = isTranslating,
-            targetLang = targetLang,
-            isAutoTranslate = isAutoTranslate,
-            onTranslateTo = { lang ->
-                targetLang = lang
-                prefs.targetLanguage = lang
-                bridge.translatePage(lang)
-            },
-            onRestoreOriginal = {
-                isTranslated = false
-                isTranslating = false
-                isAutoTranslate = false
-                prefs.isAutoTranslate = false
-                bridge.restoreOriginal()
-                Toast.makeText(context, "กลับสู่เนื้อหาต้นฉบับแล้ว", Toast.LENGTH_SHORT).show()
-            },
-            onToggleAutoTranslate = { enabled ->
-                isAutoTranslate = enabled
-                prefs.isAutoTranslate = enabled
-                if (enabled) {
-                    bridge.translatePage(targetLang)
-                } else {
-                    isTranslated = false
-                    isTranslating = false
-                    bridge.restoreOriginal()
-                    Toast.makeText(context, "ปิดการแปลอัตโนมัติและกลับต้นฉบับแล้ว", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onCloseBar = {
-                isTranslateBarVisible = false
-                prefs.showTranslateBar = false
-            }
-        )
-
         // Main In-App WebView
         Box(
             modifier = Modifier
@@ -944,7 +942,7 @@ fun WebCompanionScreen(
                             javaScriptCanOpenWindowsAutomatically = false
                             setSupportMultipleWindows(false)
                             cacheMode = WebSettings.LOAD_DEFAULT
-                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                             userAgentString = "$userAgentString NovelAI-AndroidBridge/1.0"
                             // Performance & RAM optimizations for budget/midrange SoCs
                             setRenderPriority(WebSettings.RenderPriority.HIGH)
@@ -957,6 +955,147 @@ fun WebCompanionScreen(
 
                         // Attach the Native TTS JavaScript Bridge
                         addJavascriptInterface(bridge, NovelTtsBridge.JS_INTERFACE_NAME)
+
+                        // Track last touch point for accurate JS link-text lookup on long press
+                        var lastTouchX = 0f
+                        var lastTouchY = 0f
+                        setOnTouchListener { _, event ->
+                            if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
+                                lastTouchX = event.x
+                                lastTouchY = event.y
+                            }
+                            false
+                        }
+
+                        // Chrome-style long-press context menu for links, images, email, and phone numbers
+                        setOnLongClickListener { view ->
+                            val wv = view as? WebView ?: return@setOnLongClickListener false
+                            val hit = wv.hitTestResult
+                            val hitType = hit.type
+                            val hitExtra = hit.extra?.trim()?.takeIf { it.isNotEmpty() }
+
+                            when (hitType) {
+                                WebView.HitTestResult.EMAIL_TYPE -> {
+                                    if (hitExtra == null) return@setOnLongClickListener false
+                                    wv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    contextMenuData = WebContextMenuData(
+                                        linkUrl = if (hitExtra.startsWith("mailto:", ignoreCase = true)) hitExtra else "mailto:$hitExtra",
+                                        hitType = hitType
+                                    )
+                                    true
+                                }
+
+                                WebView.HitTestResult.PHONE_TYPE -> {
+                                    if (hitExtra == null) return@setOnLongClickListener false
+                                    wv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    contextMenuData = WebContextMenuData(
+                                        linkUrl = if (hitExtra.startsWith("tel:", ignoreCase = true)) hitExtra else "tel:$hitExtra",
+                                        hitType = hitType
+                                    )
+                                    true
+                                }
+
+                                WebView.HitTestResult.IMAGE_TYPE -> {
+                                    if (hitExtra == null) return@setOnLongClickListener false
+                                    wv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    val cssX = (lastTouchX / resources.displayMetrics.density).toInt()
+                                    val cssY = (lastTouchY / resources.displayMetrics.density).toInt()
+                                    wv.evaluateJavascript(
+                                        """
+                                        (function() {
+                                            try {
+                                                var el = document.elementFromPoint($cssX, $cssY);
+                                                var img = el ? el.closest('img') : null;
+                                                var a = el ? el.closest('a[href]') : null;
+                                                return JSON.stringify({
+                                                    alt: (img && img.alt) ? img.alt.trim() : '',
+                                                    href: (a && a.href) ? a.href : '',
+                                                    text: (a && a.innerText) ? a.innerText.trim().slice(0, 120) : ''
+                                                });
+                                            } catch(e) { return '{}'; }
+                                        })();
+                                        """.trimIndent()
+                                    ) { raw ->
+                                        val parsed = parseLongPressJson(raw)
+                                        val alt = parsed.optString("alt").takeIf { it.isNotBlank() }
+                                        val anchorHref = parsed.optString("href").takeIf { it.isNotBlank() }
+                                        val anchorText = parsed.optString("text").takeIf { it.isNotBlank() }
+                                        contextMenuData = WebContextMenuData(
+                                            linkUrl = anchorHref,
+                                            imageUrl = hitExtra,
+                                            linkText = anchorText ?: alt,
+                                            hitType = hitType
+                                        )
+                                    }
+                                    true
+                                }
+
+                                WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                                    wv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    val cssX = (lastTouchX / resources.displayMetrics.density).toInt()
+                                    val cssY = (lastTouchY / resources.displayMetrics.density).toInt()
+                                    val msgHandler = Handler(Looper.getMainLooper()) { msg ->
+                                        val bundle = msg.data
+                                        val hrefUrl = bundle.getString("url")?.trim()?.takeIf { it.isNotEmpty() }
+                                        val imgSrc = bundle.getString("src")?.trim()?.takeIf { it.isNotEmpty() }
+                                        val hrefTitle = bundle.getString("title")?.trim()?.takeIf { it.isNotEmpty() }
+
+                                        wv.evaluateJavascript(
+                                            """
+                                            (function() {
+                                                try {
+                                                    var el = document.elementFromPoint($cssX, $cssY);
+                                                    var a = el ? el.closest('a[href]') : null;
+                                                    var img = el ? el.closest('img') : null;
+                                                    var txt = '';
+                                                    if (a) {
+                                                        txt = (a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim();
+                                                    }
+                                                    if (!txt && img && img.alt) {
+                                                        txt = img.alt.trim();
+                                                    }
+                                                    return JSON.stringify({
+                                                        href: (a && a.href) ? a.href : '',
+                                                        src: (img && (img.currentSrc || img.src)) ? (img.currentSrc || img.src) : '',
+                                                        text: txt.slice(0, 120)
+                                                    });
+                                                } catch(e) { return '{}'; }
+                                            })();
+                                            """.trimIndent()
+                                        ) { raw ->
+                                            val parsed = parseLongPressJson(raw)
+                                            val jsHref = parsed.optString("href").takeIf { it.isNotBlank() }
+                                            val jsSrc = parsed.optString("src").takeIf { it.isNotBlank() }
+                                            val jsText = parsed.optString("text").takeIf { it.isNotBlank() }
+
+                                            val resolvedLink = hrefUrl
+                                                ?: jsHref
+                                                ?: if (hitType == WebView.HitTestResult.SRC_ANCHOR_TYPE) hitExtra else null
+                                            val resolvedImage = imgSrc
+                                                ?: jsSrc
+                                                ?: if (hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) hitExtra else null
+                                            val resolvedText = hrefTitle ?: jsText
+
+                                            if (resolvedLink != null || resolvedImage != null) {
+                                                contextMenuData = WebContextMenuData(
+                                                    linkUrl = resolvedLink,
+                                                    imageUrl = resolvedImage,
+                                                    linkText = resolvedText,
+                                                    hitType = hitType
+                                                )
+                                            }
+                                        }
+                                        true
+                                    }
+                                    val msg = Message.obtain(msgHandler)
+                                    wv.requestFocusNodeHref(msg)
+                                    true
+                                }
+
+                                else -> false
+                            }
+                        }
 
                         // Native File Download Listener (.txt, .epub, .pdf, attachments, blob/data)
                         // Shows Google Chrome-style confirmation dialog (asking before download and handling duplicate files)
@@ -1018,10 +1157,16 @@ fun WebCompanionScreen(
                                 isLoading = true
                                 isTranslated = false
                                 isTranslating = false
+                                detectedSourceLang = ""
+                                manualSourceLang = "auto"
                                 if (url != null) {
                                     inputUrl = url
                                     currentUrl = url
-                                    prefs.webUrl = url
+                                    if (url.startsWith("http://", ignoreCase = true) ||
+                                        url.startsWith("https://", ignoreCase = true)
+                                    ) {
+                                        prefs.webUrl = url
+                                    }
                                 }
                                 canGoBack = view?.canGoBack() == true
                                 canGoForward = view?.canGoForward() == true
@@ -1061,10 +1206,12 @@ fun WebCompanionScreen(
                                     })();
                                 """.trimIndent(), null)
 
-                                // ONLY trigger translation if auto-translate is explicitly enabled
-                                if (prefs.isAutoTranslate) {
+                                // Trigger auto-translation only when enabled and site/language are not excluded
+                                val finishedHost = extractCleanHost(url ?: currentUrl)
+                                if (prefs.offerToTranslate && (finishedHost.isBlank() || finishedHost !in prefs.neverTranslateSites) && prefs.isAutoTranslate) {
                                     view?.postDelayed({
-                                        if (prefs.isAutoTranslate) {
+                                        val latestHost = extractCleanHost(currentUrl)
+                                        if (prefs.offerToTranslate && prefs.isAutoTranslate && (latestHost.isBlank() || latestHost !in prefs.neverTranslateSites)) {
                                             bridge.translatePage(prefs.targetLanguage)
                                         }
                                     }, 600)
@@ -1158,20 +1305,84 @@ fun WebCompanionScreen(
                                 view?.postDelayed({ view.evaluateJavascript(autoPlayScript, null) }, 600)
                             }
 
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: android.webkit.WebResourceError?
+                            ) {
+                                super.onReceivedError(view, request, error)
+                                if (request?.isForMainFrame == true) {
+                                    isLoading = false
+                                    Toast.makeText(
+                                        ctx,
+                                        "โหลดหน้าเว็บไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ต",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+
+                            override fun onReceivedSslError(
+                                view: WebView?,
+                                handler: android.webkit.SslErrorHandler?,
+                                error: android.net.http.SslError?
+                            ) {
+                                handler?.cancel()
+                                isLoading = false
+                                Toast.makeText(
+                                    ctx,
+                                    "ไม่สามารถยืนยันความปลอดภัย SSL ของเว็บไซต์นี้ได้",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                val reqUrl = request?.url?.toString() ?: return false
-                                // Intercept file download links that end with known extensions and prompt Google Chrome confirmation dialog
-                                if (reqUrl.endsWith(".txt", ignoreCase = true) ||
-                                    reqUrl.endsWith(".epub", ignoreCase = true) ||
-                                    reqUrl.endsWith(".pdf", ignoreCase = true) ||
-                                    reqUrl.endsWith(".zip", ignoreCase = true) ||
-                                    reqUrl.endsWith(".rar", ignoreCase = true) ||
-                                    reqUrl.endsWith(".nvp", ignoreCase = true)
-                                ) {
+                                val reqUri = request?.url ?: return false
+                                val reqUrl = reqUri.toString()
+                                val scheme = reqUri.scheme?.lowercase(Locale.ROOT) ?: ""
+
+                                // Forward non-HTTP(S) links (mailto:, tel:, intent://, line://, etc.) to external apps
+                                if (scheme.isNotBlank() && scheme != "http" && scheme != "https" && scheme != "about" && scheme != "blob" && scheme != "data") {
+                                    return try {
+                                        val externalIntent = if (scheme == "intent") {
+                                            Intent.parseUri(reqUrl, Intent.URI_INTENT_SCHEME).apply {
+                                                addCategory(Intent.CATEGORY_BROWSABLE)
+                                                component = null
+                                                selector = null
+                                            }
+                                        } else {
+                                            Intent(Intent.ACTION_VIEW, reqUri)
+                                        }
+                                        externalIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        ctx.startActivity(externalIntent)
+                                        true
+                                    } catch (e: Exception) {
+                                        if (scheme == "intent") {
+                                            try {
+                                                val fallbackUrl = Intent.parseUri(reqUrl, Intent.URI_INTENT_SCHEME)
+                                                    .getStringExtra("browser_fallback_url")
+                                                if (!fallbackUrl.isNullOrBlank() &&
+                                                    (fallbackUrl.startsWith("http://", ignoreCase = true) ||
+                                                        fallbackUrl.startsWith("https://", ignoreCase = true))
+                                                ) {
+                                                    view?.loadUrl(fallbackUrl)
+                                                    return true
+                                                }
+                                            } catch (_: Exception) {}
+                                        }
+                                        Toast.makeText(ctx, "ไม่พบแอปที่รองรับลิงก์นี้", Toast.LENGTH_SHORT).show()
+                                        true
+                                    }
+                                }
+
+                                val reqPath = reqUri.path?.lowercase(Locale.ROOT) ?: reqUrl.substringBefore("?").substringBefore("#").lowercase(Locale.ROOT)
+                                // Intercept file download links that end with known extensions (ignoring query/fragment)
+                                val downloadExtensions = listOf(".txt", ".epub", ".pdf", ".zip", ".rar", ".nvp")
+                                if (downloadExtensions.any { reqPath.endsWith(it) }) {
                                     var cleanFileName = URLUtil.guessFileName(reqUrl, null, null)
                                     try {
                                         cleanFileName = java.net.URLDecoder.decode(cleanFileName, "UTF-8")
                                     } catch (_: Exception) {}
+                                    cleanFileName = DownloadHelper.sanitizeFileName(cleanFileName)
                                     val isDuplicate = DownloadHelper.doesFileExist(ctx, cleanFileName)
                                     pendingDownload = ChromePendingDownload(
                                         url = reqUrl,
@@ -1192,9 +1403,16 @@ fun WebCompanionScreen(
                         webChromeClient = object : WebChromeClient() {
                             override fun onPermissionRequest(request: PermissionRequest?) {
                                 try {
-                                    request?.grant(request.resources)
+                                    val allowed = request?.resources?.filter {
+                                        it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                                    }?.toTypedArray()
+                                    if (!allowed.isNullOrEmpty()) {
+                                        request.grant(allowed)
+                                    } else {
+                                        request?.deny()
+                                    }
                                 } catch (e: Exception) {
-                                    super.onPermissionRequest(request)
+                                    request?.deny()
                                 }
                             }
 
@@ -1283,6 +1501,197 @@ fun WebCompanionScreen(
                     .testTag("novel_webview")
             )
         }
+
+        // Bottom-anchored Google Chrome-style Translation Strip
+        val activeSourceLang = if (manualSourceLang != "auto") manualSourceLang else detectedSourceLang
+        val isSiteExcluded = currentHost.isNotBlank() && currentHost in neverTranslateSites
+        val isAlwaysTranslateSource = if (activeSourceLang.isNotBlank() && activeSourceLang != "auto") {
+            activeSourceLang in alwaysTranslateLangs
+        } else {
+            isAutoTranslate
+        }
+        val isNeverTranslateSource = activeSourceLang.isNotBlank() && activeSourceLang in neverTranslateLangs
+
+        ChromeTranslateBar(
+            isVisible = isTranslateBarVisible,
+            isTranslated = isTranslated,
+            isTranslating = isTranslating,
+            targetLang = targetLang,
+            sourceLang = detectedSourceLang,
+            manualSourceLang = manualSourceLang,
+            isAlwaysTranslateSource = isAlwaysTranslateSource,
+            isNeverTranslateSource = isNeverTranslateSource,
+            currentHost = currentHost,
+            isSiteExcluded = isSiteExcluded,
+            onTranslateTo = { lang ->
+                targetLang = lang
+                prefs.targetLanguage = lang
+                isTranslating = true
+                bridge.translatePage(lang, sourceLang = manualSourceLang)
+            },
+            onSelectSourceLang = { src ->
+                manualSourceLang = src
+                isTranslating = true
+                bridge.translatePage(targetLang, force = true, sourceLang = src)
+                val label = if (src == "auto") "ตรวจจับอัตโนมัติ" else shortLanguageName(src)
+                Toast.makeText(context, "กำลังแปลจากภาษา$label", Toast.LENGTH_SHORT).show()
+            },
+            onReTranslate = {
+                isTranslating = true
+                bridge.translatePage(targetLang, force = true, sourceLang = manualSourceLang)
+            },
+            onRestoreOriginal = {
+                isTranslated = false
+                isTranslating = false
+                isAutoTranslate = false
+                prefs.isAutoTranslate = false
+                bridge.restoreOriginal()
+                Toast.makeText(context, "กลับสู่เนื้อหาต้นฉบับแล้ว", Toast.LENGTH_SHORT).show()
+            },
+            onToggleAlwaysTranslateSource = {
+                if (activeSourceLang.isNotBlank() && activeSourceLang != "auto") {
+                    val label = shortLanguageName(activeSourceLang)
+                    if (activeSourceLang in alwaysTranslateLangs) {
+                        val updated = alwaysTranslateLangs - activeSourceLang
+                        alwaysTranslateLangs = updated
+                        prefs.alwaysTranslateLangs = updated
+                        Toast.makeText(context, "ยกเลิกการแปลภาษา${label}อัตโนมัติแล้ว", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val updatedAlways = alwaysTranslateLangs + activeSourceLang
+                        alwaysTranslateLangs = updatedAlways
+                        prefs.alwaysTranslateLangs = updatedAlways
+                        val updatedNever = neverTranslateLangs - activeSourceLang
+                        neverTranslateLangs = updatedNever
+                        prefs.neverTranslateLangs = updatedNever
+                        isTranslating = true
+                        bridge.translatePage(targetLang, sourceLang = manualSourceLang)
+                        Toast.makeText(context, "จะแปลหน้าเว็บภาษา${label}อัตโนมัติเสมอ", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val nextAuto = !isAutoTranslate
+                    isAutoTranslate = nextAuto
+                    prefs.isAutoTranslate = nextAuto
+                    if (nextAuto) {
+                        isTranslating = true
+                        bridge.translatePage(targetLang, sourceLang = manualSourceLang)
+                    } else {
+                        isTranslated = false
+                        isTranslating = false
+                        bridge.restoreOriginal()
+                        Toast.makeText(context, "ปิดการแปลอัตโนมัติแล้ว", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onNeverTranslateSource = {
+                if (activeSourceLang.isNotBlank() && activeSourceLang != "auto") {
+                    val label = shortLanguageName(activeSourceLang)
+                    if (activeSourceLang in neverTranslateLangs) {
+                        val updated = neverTranslateLangs - activeSourceLang
+                        neverTranslateLangs = updated
+                        prefs.neverTranslateLangs = updated
+                        Toast.makeText(context, "กลับมาเสนอแปลภาษา${label}แล้ว", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val updatedNever = neverTranslateLangs + activeSourceLang
+                        neverTranslateLangs = updatedNever
+                        prefs.neverTranslateLangs = updatedNever
+                        val updatedAlways = alwaysTranslateLangs - activeSourceLang
+                        alwaysTranslateLangs = updatedAlways
+                        prefs.alwaysTranslateLangs = updatedAlways
+                        isTranslated = false
+                        isTranslating = false
+                        bridge.restoreOriginal()
+                        isTranslateBarVisible = false
+                        prefs.showTranslateBar = false
+                        Toast.makeText(context, "จะไม่เสนอแปลหน้าเว็บภาษา${label}อีก", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onToggleNeverTranslateSite = {
+                if (currentHost.isNotBlank()) {
+                    if (currentHost in neverTranslateSites) {
+                        val updated = neverTranslateSites - currentHost
+                        neverTranslateSites = updated
+                        prefs.neverTranslateSites = updated
+                        Toast.makeText(context, "กลับมาแปล $currentHost ได้แล้ว", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val updated = neverTranslateSites + currentHost
+                        neverTranslateSites = updated
+                        prefs.neverTranslateSites = updated
+                        isTranslated = false
+                        isTranslating = false
+                        bridge.restoreOriginal()
+                        isTranslateBarVisible = false
+                        prefs.showTranslateBar = false
+                        Toast.makeText(context, "จะไม่แปลเว็บไซต์ $currentHost อัตโนมัติ", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onOpenSettings = {
+                showTranslateSettingsDialog = true
+            },
+            onCloseBar = {
+                isTranslateBarVisible = false
+                prefs.showTranslateBar = false
+            }
+        )
+    }
+
+    if (showTranslateSettingsDialog) {
+        ChromeTranslateSettingsDialog(
+            offerToTranslate = offerToTranslate,
+            targetLang = targetLang,
+            alwaysTranslateLangs = alwaysTranslateLangs,
+            neverTranslateLangs = neverTranslateLangs,
+            neverTranslateSites = neverTranslateSites,
+            onOfferToTranslateChange = { enabled ->
+                offerToTranslate = enabled
+                prefs.offerToTranslate = enabled
+                if (!enabled) {
+                    isTranslateBarVisible = false
+                    prefs.showTranslateBar = false
+                }
+            },
+            onTargetLangChange = { code ->
+                targetLang = code
+                prefs.targetLanguage = code
+                if (isTranslated) {
+                    isTranslating = true
+                    bridge.translatePage(code, force = true, sourceLang = manualSourceLang)
+                }
+            },
+            onAddAlwaysTranslateLang = { code ->
+                val updatedAlways = alwaysTranslateLangs + code
+                alwaysTranslateLangs = updatedAlways
+                prefs.alwaysTranslateLangs = updatedAlways
+                val updatedNever = neverTranslateLangs - code
+                neverTranslateLangs = updatedNever
+                prefs.neverTranslateLangs = updatedNever
+            },
+            onRemoveAlwaysTranslateLang = { code ->
+                val updated = alwaysTranslateLangs - code
+                alwaysTranslateLangs = updated
+                prefs.alwaysTranslateLangs = updated
+            },
+            onAddNeverTranslateLang = { code ->
+                val updatedNever = neverTranslateLangs + code
+                neverTranslateLangs = updatedNever
+                prefs.neverTranslateLangs = updatedNever
+                val updatedAlways = alwaysTranslateLangs - code
+                alwaysTranslateLangs = updatedAlways
+                prefs.alwaysTranslateLangs = updatedAlways
+            },
+            onRemoveNeverTranslateLang = { code ->
+                val updated = neverTranslateLangs - code
+                neverTranslateLangs = updated
+                prefs.neverTranslateLangs = updated
+            },
+            onRemoveNeverTranslateSite = { host ->
+                val updated = neverTranslateSites - host
+                neverTranslateSites = updated
+                prefs.neverTranslateSites = updated
+            },
+            onDismiss = { showTranslateSettingsDialog = false }
+        )
     }
 
     if (showDownloadsSheet) {
@@ -1301,7 +1710,10 @@ fun WebCompanionScreen(
         val sizeSuffix = if (sizeFormatted.isNotBlank()) " ($sizeFormatted)" else ""
 
         AlertDialog(
-            onDismissRequest = { pendingDownload = null },
+            onDismissRequest = {
+                bridge.discardPendingFile(pending.tempFilePath)
+                pendingDownload = null
+            },
             containerColor = Color(0xFF28282D),
             shape = RoundedCornerShape(26.dp),
             title = {
@@ -1346,25 +1758,28 @@ fun WebCompanionScreen(
                     onClick = {
                         val p = pending
                         pendingDownload = null
-                        if (!p.base64Payload.isNullOrBlank()) {
-                            bridge.saveBase64FileInternal(
-                                p.base64Payload,
+                        if (!p.tempFilePath.isNullOrBlank()) {
+                            bridge.commitPendingFile(
+                                p.tempFilePath,
                                 p.mimetype ?: "application/octet-stream",
                                 p.fileName
                             )
                         } else if (p.isBlob) {
+                            val quotedUrl = JSONObject.quote(p.url)
+                            val quotedMime = JSONObject.quote(p.mimetype ?: "text/plain")
+                            val quotedName = JSONObject.quote(p.fileName)
                             webViewInstance?.evaluateJavascript("""
                                 (function() {
-                                    fetch('${p.url}')
+                                    fetch($quotedUrl)
                                         .then(function(r) { return r.blob(); })
                                         .then(function(blob) {
                                             var reader = new FileReader();
                                             reader.onloadend = function() {
-                                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.saveBase64File === 'function') {
-                                                    window.AndroidTtsBridge.saveBase64File(
+                                                if (window.AndroidTtsBridge && typeof window.AndroidTtsBridge.saveConfirmedBase64File === 'function') {
+                                                    window.AndroidTtsBridge.saveConfirmedBase64File(
                                                         reader.result,
-                                                        blob.type || '${p.mimetype ?: "text/plain"}',
-                                                        '${p.fileName}'
+                                                        blob.type || $quotedMime,
+                                                        $quotedName
                                                     );
                                                 }
                                             };
@@ -1381,7 +1796,8 @@ fun WebCompanionScreen(
                                 url = p.url,
                                 userAgent = p.userAgent,
                                 contentDisposition = p.contentDisposition,
-                                mimetype = p.mimetype
+                                mimetype = p.mimetype,
+                                preferredFileName = p.fileName
                             )
                         }
                     }
@@ -1395,7 +1811,12 @@ fun WebCompanionScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDownload = null }) {
+                TextButton(
+                    onClick = {
+                        bridge.discardPendingFile(pending.tempFilePath)
+                        pendingDownload = null
+                    }
+                ) {
                     Text(
                         text = "ยกเลิก",
                         color = Color(0xFFD0BCFF),
@@ -1405,6 +1826,112 @@ fun WebCompanionScreen(
                 }
             }
         )
+    }
+
+    // Google Chrome Style Long-Press Context Menu
+    contextMenuData?.let { menuData ->
+        ChromeContextMenuDialog(
+            data = menuData,
+            onDismiss = { contextMenuData = null },
+            onOpenLinkHere = { url ->
+                if (url.startsWith("http://", ignoreCase = true) ||
+                    url.startsWith("https://", ignoreCase = true)
+                ) {
+                    webViewInstance?.loadUrl(url)
+                } else {
+                    openExternalUrl(context, url)
+                }
+            },
+            onOpenExternal = { url ->
+                openExternalUrl(context, url)
+            },
+            onCopyText = { text, toastMessage ->
+                try {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("Copied from web", text))
+                    Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(context, "ไม่สามารถคัดลอกได้", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDownloadUrl = { url, isImage ->
+                var guessedName = URLUtil.guessFileName(url, null, if (isImage) "image/*" else null)
+                try {
+                    guessedName = java.net.URLDecoder.decode(guessedName, "UTF-8")
+                } catch (_: Exception) {}
+                if (isImage && (!guessedName.contains(".") || guessedName.endsWith(".bin", ignoreCase = true))) {
+                    guessedName = "image_${System.currentTimeMillis()}.jpg"
+                }
+                val cleanName = DownloadHelper.sanitizeFileName(guessedName)
+                val isDuplicate = DownloadHelper.doesFileExist(context, cleanName)
+                pendingDownload = ChromePendingDownload(
+                    url = url,
+                    userAgent = webViewInstance?.settings?.userAgentString,
+                    contentDisposition = null,
+                    mimetype = if (isImage) "image/*" else null,
+                    fileName = cleanName,
+                    contentLength = 0L,
+                    isDuplicate = isDuplicate,
+                    isBlob = false
+                )
+            },
+            onSaveDataImage = { dataUrl ->
+                val header = dataUrl.substringBefore(",")
+                val mime = header.substringAfter("data:").substringBefore(";").ifBlank { "image/png" }
+                val ext = when {
+                    mime.contains("jpeg", ignoreCase = true) || mime.contains("jpg", ignoreCase = true) -> "jpg"
+                    mime.contains("webp", ignoreCase = true) -> "webp"
+                    mime.contains("gif", ignoreCase = true) -> "gif"
+                    else -> "png"
+                }
+                bridge.saveBase64File(dataUrl, mime, "image_${System.currentTimeMillis()}.$ext")
+            },
+            onShareUrl = { shareValue ->
+                try {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, shareValue)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "แชร์"))
+                } catch (e: Exception) {
+                    Toast.makeText(context, "ไม่สามารถเปิดเมนูแชร์ได้", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+}
+
+private fun parseLongPressJson(raw: String?): JSONObject {
+    if (raw.isNullOrBlank() || raw == "null") return JSONObject()
+    return try {
+        val unquoted = org.json.JSONTokener(raw).nextValue()
+        when (unquoted) {
+            is String -> JSONObject(unquoted)
+            is JSONObject -> unquoted
+            else -> JSONObject()
+        }
+    } catch (_: Exception) {
+        JSONObject()
+    }
+}
+
+private fun openExternalUrl(context: Context, url: String) {
+    try {
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
+        val intent = if (scheme == "intent") {
+            Intent.parseUri(url, Intent.URI_INTENT_SCHEME).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                component = null
+                selector = null
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW, uri)
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, "ไม่พบแอปที่รองรับลิงก์นี้", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -1417,8 +1944,16 @@ data class ChromePendingDownload(
     val contentLength: Long = 0L,
     val isDuplicate: Boolean,
     val isBlob: Boolean = false,
-    val base64Payload: String? = null
+    val tempFilePath: String? = null
 )
+
+private fun extractCleanHost(url: String): String {
+    return try {
+        Uri.parse(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: ""
+    } catch (_: Exception) {
+        ""
+    }
+}
 
 private fun formatChromeDownloadSize(bytes: Long): String {
     if (bytes <= 0) return ""

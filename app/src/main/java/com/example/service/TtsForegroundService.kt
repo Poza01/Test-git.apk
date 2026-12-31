@@ -62,6 +62,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     private var currentAudioSourceType: AudioSourceType = AudioSourceType.LOCAL_DOCUMENT
     private var currentUtteranceId = 0L
     private var pendingSpeechAction: (() -> Unit)? = null
+    @Volatile
     private var currentWebUtteranceId: String? = null
     private var isWebAudioPlaying: Boolean = false
     private var webIdleJob: kotlinx.coroutines.Job? = null
@@ -334,7 +335,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
 
     private fun handleParagraphCompleted() {
         val state = _playbackState.value
-        if (!state.isPlaying || state.isPaused) return
+        if (isUserPaused || !state.isPlaying || state.isPaused) return
 
         val nextIndex = state.activeParagraphIndex + 1
         if (nextIndex < state.paragraphs.size) {
@@ -367,6 +368,11 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         }
 
         val safeStart = startIndex.coerceIn(0, cleanList.size - 1)
+        isUserPaused = false
+        isWebAudioPlaying = false
+        webIdleJob?.cancel()
+        stopWebStreamKeepAlive()
+        currentAudioSourceType = AudioSourceType.LOCAL_DOCUMENT
         _playbackState.update {
             it.copy(
                 paragraphs = cleanList,
@@ -431,9 +437,12 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         tts?.setSpeechRate(currentRate)
         tts?.setPitch(currentPitch)
 
-        if (cleanText.any { it in '\u0E00'..'\u0E7F' }) {
+        if (cleanText.any { it in '\u0E00'..'\u0E7F' } &&
+            tts?.voice?.locale?.language?.equals("th", ignoreCase = true) != true
+        ) {
             try {
                 tts?.language = Locale("th", "TH")
+                _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
             } catch (e: Exception) {}
         }
 
@@ -626,8 +635,13 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                             isPaused = false
                         )
                     }
-                    if (textToSpeak.any { it in '\u0E00'..'\u0E7F' }) {
-                        try { tts?.language = Locale("th", "TH") } catch (e: Exception) {}
+                    if (textToSpeak.any { it in '\u0E00'..'\u0E7F' } &&
+                        tts?.voice?.locale?.language?.equals("th", ignoreCase = true) != true
+                    ) {
+                        try {
+                            tts?.language = Locale("th", "TH")
+                            _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
+                        } catch (e: Exception) {}
                     }
                     tts?.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
                 }
@@ -672,8 +686,13 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
                     isPaused = false
                 )
             }
-            if (textToSpeak.any { it in '\u0E00'..'\u0E7F' }) {
-                try { tts?.language = Locale("th", "TH") } catch (e: Exception) {}
+            if (textToSpeak.any { it in '\u0E00'..'\u0E7F' } &&
+                tts?.voice?.locale?.language?.equals("th", ignoreCase = true) != true
+            ) {
+                try {
+                    tts?.language = Locale("th", "TH")
+                    _playbackState.value.selectedVoiceName?.let { vName -> setVoice(vName) }
+                } catch (e: Exception) {}
             }
             tts?.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }
@@ -732,6 +751,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun skipNext() {
+        isUserPaused = false
         val state = _playbackState.value
         when (currentAudioSourceType) {
             AudioSourceType.LOCAL_DOCUMENT -> {
@@ -770,6 +790,7 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun skipPrevious() {
+        isUserPaused = false
         val state = _playbackState.value
         when (currentAudioSourceType) {
             AudioSourceType.LOCAL_DOCUMENT -> {
@@ -843,15 +864,19 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun startAsForegroundService() {
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to start foreground service: ${e.message}", e)
         }
     }
 
@@ -906,6 +931,8 @@ class TtsForegroundService : Service(), TextToSpeech.OnInitListener {
         return try {
             val isPlaying = state.isPlaying
             val compactViews = RemoteViews(packageName, R.layout.notification_custom_player).apply {
+                setTextViewText(R.id.txt_notif_title, title)
+                setTextViewText(R.id.txt_notif_subtitle, paraInfo)
                 setImageViewResource(
                     R.id.btn_notif_play_pause,
                     if (isPlaying) R.drawable.ic_notif_pause_dark else R.drawable.ic_notif_play_dark

@@ -20,6 +20,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -114,7 +116,14 @@ class MainActivity : ComponentActivity() {
 
     private fun bindTtsService() {
         val intent = Intent(this, TtsForegroundService::class.java)
-        startService(intent) // Ensure service stays alive
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (e: Exception) {
+            // Safe fallback if system denies immediate foreground start
+            try {
+                startService(intent)
+            } catch (_: Exception) {}
+        }
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
     }
 
@@ -190,6 +199,11 @@ fun MainAppContainer(
                         .fillMaxSize()
                         .zIndex(2f)
                         .background(Color(0xFF0F0F0F))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
                 ) {
                     VoiceSettingsScreen(
                         service = service,
@@ -205,6 +219,11 @@ fun MainAppContainer(
                         .fillMaxSize()
                         .zIndex(2f)
                         .background(Color(0xFF0F0F0F))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
                 ) {
                     HyperOsGuideScreen(
                         service = service,

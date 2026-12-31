@@ -3,7 +3,10 @@ package com.example.update
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +24,8 @@ data class UpdateInfo(
     val latestVersionCode: Int,
     val downloadUrl: String,
     val releaseTitle: String,
-    val releaseNotes: String
+    val releaseNotes: String,
+    val errorMessage: String? = null
 )
 
 object AppUpdateManager {
@@ -49,7 +53,15 @@ object AppUpdateManager {
             val repo = targetRepo?.trim()?.takeIf { it.isNotBlank() } ?: getSavedRepo(context)
             if (repo.isBlank() || !repo.contains("/")) {
                 Log.w(TAG, "No valid GitHub repository configured (format: owner/repo)")
-                return@withContext UpdateInfo(false, "", 0, "", "", "")
+                return@withContext UpdateInfo(
+                    hasUpdate = false,
+                    latestVersionName = "",
+                    latestVersionCode = 0,
+                    downloadUrl = "",
+                    releaseTitle = "",
+                    releaseNotes = "",
+                    errorMessage = "ยังไม่ได้ตั้งค่าคลัง GitHub สำหรับตรวจหาอัปเดต"
+                )
             }
 
             val url = "https://api.github.com/repos/$repo/releases/latest"
@@ -62,9 +74,25 @@ object AppUpdateManager {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     Log.w(TAG, "GitHub release check failed: HTTP ${response.code}")
-                    return@withContext UpdateInfo(false, "", 0, "", "", "")
+                    return@withContext UpdateInfo(
+                        hasUpdate = false,
+                        latestVersionName = "",
+                        latestVersionCode = 0,
+                        downloadUrl = "",
+                        releaseTitle = "",
+                        releaseNotes = "",
+                        errorMessage = "ไม่สามารถตรวจสอบอัปเดตได้ (HTTP ${response.code})"
+                    )
                 }
-                val bodyStr = response.body?.string() ?: return@withContext UpdateInfo(false, "", 0, "", "", "")
+                val bodyStr = response.body?.string() ?: return@withContext UpdateInfo(
+                    hasUpdate = false,
+                    latestVersionName = "",
+                    latestVersionCode = 0,
+                    downloadUrl = "",
+                    releaseTitle = "",
+                    releaseNotes = "",
+                    errorMessage = "ไม่พบข้อมูลเวอร์ชันจาก GitHub"
+                )
                 val json = JSONObject(bodyStr)
                 val tagName = json.optString("tag_name", "")
                 val releaseTitle = json.optString("name", "NovelAI TTS Update")
@@ -85,7 +113,15 @@ object AppUpdateManager {
                 }
 
                 if (downloadUrl.isBlank()) {
-                    return@withContext UpdateInfo(false, "", 0, "", "", "")
+                    return@withContext UpdateInfo(
+                        hasUpdate = false,
+                        latestVersionName = "",
+                        latestVersionCode = 0,
+                        downloadUrl = "",
+                        releaseTitle = "",
+                        releaseNotes = "",
+                        errorMessage = "ไม่พบไฟล์ APK ในรีลีสล่าสุด"
+                    )
                 }
 
                 // Parse version
@@ -116,7 +152,15 @@ object AppUpdateManager {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error checking for update", e)
-            UpdateInfo(false, "", 0, "", "", "")
+            UpdateInfo(
+                hasUpdate = false,
+                latestVersionName = "",
+                latestVersionCode = 0,
+                downloadUrl = "",
+                releaseTitle = "",
+                releaseNotes = "",
+                errorMessage = "เชื่อมต่อตรวจสอบอัปเดตไม่สำเร็จ"
+            )
         }
     }
 
@@ -148,30 +192,29 @@ object AppUpdateManager {
                 val apkFile = File(apkDir, "update.apk")
                 if (apkFile.exists()) apkFile.delete()
 
-                val inputStream = body.byteStream()
-                val outputStream = FileOutputStream(apkFile)
-                val buffer = ByteArray(8192)
-                var bytesRead: Int
-                var totalBytesRead = 0L
+                body.byteStream().use { inputStream ->
+                    FileOutputStream(apkFile).use { outputStream ->
+                        val buffer = ByteArray(8192)
+                        var bytesRead: Int
+                        var totalBytesRead = 0L
 
-                while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                    outputStream.write(buffer, 0, bytesRead)
-                    totalBytesRead += bytesRead
-                    if (contentLength > 0) {
-                        val progress = totalBytesRead.toFloat() / contentLength.toFloat()
-                        withContext(Dispatchers.Main) {
-                            onProgress(progress)
+                        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                            outputStream.write(buffer, 0, bytesRead)
+                            totalBytesRead += bytesRead
+                            if (contentLength > 0) {
+                                val progress = totalBytesRead.toFloat() / contentLength.toFloat()
+                                withContext(Dispatchers.Main) {
+                                    onProgress(progress)
+                                }
+                            }
                         }
+                        outputStream.flush()
                     }
                 }
-                outputStream.flush()
-                outputStream.close()
-                inputStream.close()
 
-                withContext(Dispatchers.Main) {
+                return@withContext withContext(Dispatchers.Main) {
                     installApk(context, apkFile)
                 }
-                return@withContext true
             }
         } catch (e: Exception) {
             Log.e(TAG, "Download error", e)
@@ -179,8 +222,26 @@ object AppUpdateManager {
         }
     }
 
-    fun installApk(context: Context, apkFile: File) {
+    fun installApk(context: Context, apkFile: File): Boolean {
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !context.packageManager.canRequestPackageInstalls()
+            ) {
+                Toast.makeText(
+                    context,
+                    "กรุณาอนุญาตการติดตั้งแอปจากแหล่งนี้ก่อน แล้วกดติดตั้งอีกครั้ง",
+                    Toast.LENGTH_LONG
+                ).show()
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(settingsIntent)
+                return false
+            }
+
             val apkUri: Uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
@@ -191,8 +252,11 @@ object AppUpdateManager {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
             }
             context.startActivity(intent)
+            return true
         } catch (e: Exception) {
             Log.e(TAG, "Install launch error", e)
+            Toast.makeText(context, "ไม่สามารถเปิดหน้าติดตั้ง APK ได้", Toast.LENGTH_SHORT).show()
+            return false
         }
     }
 }

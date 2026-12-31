@@ -13,15 +13,19 @@ import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URLDecoder
 
 object DownloadHelper {
     private const val TAG = "DownloadHelper"
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _downloadsFlow = MutableStateFlow<List<DownloadItem>>(emptyList())
     val downloadsFlow = _downloadsFlow.asStateFlow()
@@ -59,30 +63,50 @@ object DownloadHelper {
         refreshDownloads(context)
     }
 
+    fun sanitizeFileName(rawName: String?): String {
+        val fallback = "download_${System.currentTimeMillis()}"
+        val cleaned = (rawName?.ifBlank { null } ?: fallback)
+            .replace("[/\\\\:*?\"<>|\\x00-\\x1F]".toRegex(), "_")
+            .replace("..", "_")
+            .trim(' ', '.')
+        return cleaned.ifBlank { fallback }
+    }
+
     fun refreshDownloads(context: Context) {
+        val appContext = context.applicationContext
+        ioScope.launch {
+            refreshDownloadsNow(appContext)
+        }
+    }
+
+    private fun refreshDownloadsNow(context: Context) {
         val files = mutableListOf<DownloadItem>()
         val seenPaths = mutableSetOf<String>()
+        val seenKeys = mutableSetOf<String>()
 
         try {
-            // 1. App-specific download folder
-            val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-            if (appDownloadDir != null && appDownloadDir.exists()) {
-                appDownloadDir.listFiles()?.forEach { file ->
-                    if (file.isFile && !seenPaths.contains(file.absolutePath)) {
-                        seenPaths.add(file.absolutePath)
-                        files.add(DownloadItem(fileName = file.name, file = file))
+            // 1. Public Downloads folder first (prefer public copy so user sees the real shared file)
+            val publicDownloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (publicDownloadDir != null && publicDownloadDir.exists()) {
+                publicDownloadDir.listFiles()?.forEach { file ->
+                    if (file.isFile && seenPaths.add(file.absolutePath)) {
+                        val key = "${file.name.lowercase()}|${file.length()}"
+                        if (seenKeys.add(key)) {
+                            files.add(DownloadItem(fileName = file.name, file = file))
+                        }
                     }
                 }
             }
 
-            // 2. Public Downloads folder (if accessible)
-            val publicDownloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (publicDownloadDir != null && publicDownloadDir.exists()) {
-                publicDownloadDir.listFiles()?.forEach { file ->
-                    if (file.isFile && !seenPaths.contains(file.absolutePath)) {
-                        // Include recently downloaded files or common novel/text formats
-                        seenPaths.add(file.absolutePath)
-                        files.add(DownloadItem(fileName = file.name, file = file))
+            // 2. App-specific download folder (skip exact duplicates already listed from public Downloads)
+            val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            if (appDownloadDir != null && appDownloadDir.exists()) {
+                appDownloadDir.listFiles()?.forEach { file ->
+                    if (file.isFile && seenPaths.add(file.absolutePath)) {
+                        val key = "${file.name.lowercase()}|${file.length()}"
+                        if (seenKeys.add(key)) {
+                            files.add(DownloadItem(fileName = file.name, file = file))
+                        }
                     }
                 }
             }
@@ -101,29 +125,42 @@ object DownloadHelper {
         userAgent: String? = null,
         contentDisposition: String? = null,
         mimetype: String? = null,
+        preferredFileName: String? = null,
         onDownloadStarted: ((fileName: String) -> Unit)? = null
     ): Boolean {
         try {
-            var cleanFileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+            var guessedName = preferredFileName?.takeIf { it.isNotBlank() }
+                ?: URLUtil.guessFileName(url, contentDisposition, mimetype)
             try {
-                cleanFileName = URLDecoder.decode(cleanFileName, "UTF-8")
+                guessedName = URLDecoder.decode(guessedName, "UTF-8")
             } catch (_: Exception) {}
+            val cleanFileName = sanitizeFileName(guessedName)
 
-            // Target destination directory: App-specific Download directory (Always accessible without runtime permissions)
+            // Target destination: Public Downloads on Android 10+ (no storage permission needed with DownloadManager),
+            // fallback to app-specific Download dir on older Android or if public dir fails.
             val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: context.filesDir
-
-            val targetFile = File(appDownloadDir, cleanFileName)
+            if (!appDownloadDir.exists()) {
+                appDownloadDir.mkdirs()
+            }
+            val appTargetFile = File(appDownloadDir, cleanFileName)
             val uri = Uri.parse(url)
 
             val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
             if (downloadManager != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                 val request = DownloadManager.Request(uri).apply {
                     setTitle(cleanFileName)
-                    setDescription("กำลังดาวน์โหลดจากเว็ปไซต์...")
+                    setDescription("กำลังดาวน์โหลดจากเว็บไซต์...")
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                    setDestinationUri(Uri.fromFile(targetFile))
-                    setMimeType(mimetype ?: DownloadItem.getMimeType(targetFile))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, cleanFileName)
+                    } else {
+                        if (appTargetFile.exists()) {
+                            appTargetFile.delete()
+                        }
+                        setDestinationUri(Uri.fromFile(appTargetFile))
+                    }
+                    setMimeType(mimetype ?: DownloadItem.getMimeType(appTargetFile))
 
                     // Cookie forwarding
                     val cookies = CookieManager.getInstance().getCookie(url)
@@ -135,7 +172,25 @@ object DownloadHelper {
                     }
                 }
 
-                downloadManager.enqueue(request)
+                try {
+                    downloadManager.enqueue(request)
+                } catch (ePublic: Exception) {
+                    Log.w(TAG, "Public DownloadManager destination failed, falling back to app dir: ${ePublic.message}")
+                    if (appTargetFile.exists()) {
+                        appTargetFile.delete()
+                    }
+                    val fallbackRequest = DownloadManager.Request(uri).apply {
+                        setTitle(cleanFileName)
+                        setDescription("กำลังดาวน์โหลดจากเว็บไซต์...")
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationUri(Uri.fromFile(appTargetFile))
+                        setMimeType(mimetype ?: DownloadItem.getMimeType(appTargetFile))
+                        val cookies = CookieManager.getInstance().getCookie(url)
+                        if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
+                        if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                    }
+                    downloadManager.enqueue(fallbackRequest)
+                }
                 onDownloadStarted?.invoke(cleanFileName)
                 Toast.makeText(context, "เริ่มดาวน์โหลด: $cleanFileName", Toast.LENGTH_SHORT).show()
                 refreshDownloads(context)
@@ -211,11 +266,32 @@ object DownloadHelper {
         }
     }
 
+    private fun deleteCompanionDuplicate(context: Context, deletedName: String, deletedSize: Long, originalPath: String) {
+        try {
+            val dirs = listOfNotNull(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            )
+            dirs.forEach { dir ->
+                val candidate = File(dir, deletedName)
+                if (candidate.exists() && candidate.absolutePath != originalPath && candidate.length() == deletedSize) {
+                    candidate.delete()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
     suspend fun deleteFile(context: Context, item: DownloadItem): Boolean = withContext(Dispatchers.IO) {
         try {
             if (item.file.exists()) {
+                val size = item.file.length()
+                val name = item.file.name
+                val path = item.file.absolutePath
                 val deleted = item.file.delete()
-                refreshDownloads(context)
+                if (deleted) {
+                    deleteCompanionDuplicate(context, name, size, path)
+                }
+                refreshDownloadsNow(context)
                 return@withContext deleted
             }
         } catch (e: Exception) {
@@ -225,14 +301,15 @@ object DownloadHelper {
     }
 
     fun doesFileExist(context: Context, fileName: String): Boolean {
+        val safeName = sanitizeFileName(fileName)
         try {
             val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: context.filesDir
-            val fileInApp = File(appDownloadDir, fileName)
+            val fileInApp = File(appDownloadDir, safeName)
             if (fileInApp.exists()) return true
 
             val publicDownloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (publicDownloadDir != null && File(publicDownloadDir, fileName).exists()) {
+            if (publicDownloadDir != null && File(publicDownloadDir, safeName).exists()) {
                 return true
             }
         } catch (_: Exception) {}
@@ -243,13 +320,33 @@ object DownloadHelper {
         try {
             if (!item.file.exists()) return@withContext false
             val parentDir = item.file.parentFile ?: return@withContext false
-            val newFile = File(parentDir, newNameWithExt)
+            val safeName = sanitizeFileName(newNameWithExt)
+            val newFile = File(parentDir, safeName)
+            if (newFile.canonicalFile.parentFile != parentDir.canonicalFile) {
+                return@withContext false
+            }
             if (newFile.exists() && newFile.absolutePath != item.file.absolutePath) {
                 return@withContext false
             }
+            val oldName = item.file.name
+            val oldSize = item.file.length()
+            val oldPath = item.file.absolutePath
             val renamed = item.file.renameTo(newFile)
             if (renamed) {
-                refreshDownloads(context)
+                // Also rename exact duplicate in companion folder if present
+                try {
+                    val dirs = listOfNotNull(
+                        context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    )
+                    dirs.forEach { dir ->
+                        val companion = File(dir, oldName)
+                        if (companion.exists() && companion.absolutePath != oldPath && companion.length() == oldSize) {
+                            companion.renameTo(File(dir, safeName))
+                        }
+                    }
+                } catch (_: Exception) {}
+                refreshDownloadsNow(context)
             }
             return@withContext renamed
         } catch (e: Exception) {
@@ -262,12 +359,18 @@ object DownloadHelper {
         var count = 0
         try {
             items.forEach { item ->
-                if (item.file.exists() && item.file.delete()) {
-                    count++
+                if (item.file.exists()) {
+                    val size = item.file.length()
+                    val name = item.file.name
+                    val path = item.file.absolutePath
+                    if (item.file.delete()) {
+                        deleteCompanionDuplicate(context, name, size, path)
+                        count++
+                    }
                 }
             }
             if (count > 0) {
-                refreshDownloads(context)
+                refreshDownloadsNow(context)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error batch deleting files: ${e.message}", e)
